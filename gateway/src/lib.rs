@@ -9,11 +9,19 @@ pub mod devices;
 pub mod devices_tui;
 pub mod error;
 pub mod http;
+pub mod image_util;
 pub mod lease;
 pub mod mcp;
 pub mod manager;
+pub mod metrics;
+pub mod policy;
+pub mod recording;
+pub mod rustdesk_api;
 pub mod session;
+pub mod state_store;
 pub mod timeutil;
+pub mod tls;
+pub mod wol;
 
 /// Use in tests and by `main`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
