@@ -58,6 +58,12 @@ pub struct App {
     pub message: Option<(String, bool)>,
 }
 
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl App {
     /// A fresh app; call [`App::load`] before the first draw.
     pub fn new() -> Self {

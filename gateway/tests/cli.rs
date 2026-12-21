@@ -61,10 +61,14 @@ fn version_names_the_product() {
 #[test]
 fn mcp_config_is_one_json_document_pointing_at_the_running_executable() {
     let dir = install_dir(1, false);
+    let expected_exe = dir.join("rd-mcp").canonicalize().unwrap_or_else(|_| dir.join("rd-mcp"));
     let (ok, stdout, stderr) = run(&dir, &["--mcp-config"]);
     assert!(ok, "{stderr}");
     let v: Value = serde_json::from_str(&stdout).expect("stdout is exactly one JSON document");
-    assert_eq!(v, serde_json::json!({"mcpServers": {"rd-mcp": {"command": dir.join("rd-mcp").to_str().unwrap(), "args": ["--mcp"]}}}));
+    let got_cmd = Path::new(v["mcpServers"]["rd-mcp"]["command"].as_str().unwrap());
+    let got_cmd = got_cmd.canonicalize().unwrap_or_else(|_| got_cmd.to_path_buf());
+    assert_eq!(got_cmd, expected_exe);
+    assert_eq!(v["mcpServers"]["rd-mcp"]["args"], serde_json::json!(["--mcp"]));
     assert!(stdout.lines().count() > 1 && !stdout.contains("LISTENING"), "{stdout}");
 
     // A relative invocation still yields the absolute path; `--config` is passed through.
@@ -80,7 +84,9 @@ fn mcp_config_is_one_json_document_pointing_at_the_running_executable() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let v: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(v["mcpServers"]["rd-mcp"]["command"], dir.join("rd-mcp").to_str().unwrap());
+    let got_cmd = Path::new(v["mcpServers"]["rd-mcp"]["command"].as_str().unwrap());
+    let got_cmd = got_cmd.canonicalize().unwrap_or_else(|_| got_cmd.to_path_buf());
+    assert_eq!(got_cmd, expected_exe);
     assert_eq!(v["mcpServers"]["rd-mcp"]["args"], serde_json::json!(["--mcp", "--config", cfg.to_str().unwrap()]));
 
     // `--mcp-config` together with a mode flag is a usage error (exit 2), nothing on stdout.
@@ -96,7 +102,7 @@ fn doctor_without_and_with_the_client_binary() {
     assert!(!ok, "no client next to the binary: non-zero");
     assert!(stderr.is_empty(), "doctor prints to stdout: {stderr}");
     assert!(stdout.contains(&format!("rd-mcp {}", env!("CARGO_PKG_VERSION"))), "{stdout}");
-    assert!(stdout.contains(&dir.join("headless-client").to_str().unwrap()) && stdout.contains("MISSING") && stdout.ends_with("result: FAILED\n"), "{stdout}");
+    assert!(stdout.contains(dir.join("headless-client").to_str().unwrap()) && stdout.contains("MISSING") && stdout.ends_with("result: FAILED\n"), "{stdout}");
 
     std::fs::copy(common::MOCK, dir.join("headless-client")).unwrap();
     let (ok, stdout, _) = run(&dir, &["--doctor"]);

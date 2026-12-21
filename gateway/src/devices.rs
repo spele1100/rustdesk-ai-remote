@@ -137,10 +137,35 @@ impl Store {
         // Both files are created here when absent; that is why nothing calls this before a
         // request names a device.
         if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder
+                    .create(dir)
+                    .map_err(|e| DeviceError::Store(format!("cannot create the device store directory {}: {e}", dir.display())))?;
+            }
+            #[cfg(not(unix))]
             std::fs::create_dir_all(dir).map_err(|e| DeviceError::Store(format!("cannot create the device store directory {}: {e}", dir.display())))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .open(db_path);
         }
         let conn = Connection::open(db_path)
             .map_err(|e| DeviceError::Store(format!("cannot open the device store {}: {e}", db_path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(CREATE_TABLE)
             .map_err(|e| DeviceError::Store(format!("cannot initialise the device store {}: {e}", db_path.display())))?;
         let rows: i64 = conn
@@ -258,7 +283,7 @@ impl Store {
             .conn
             .execute(
                 "UPDATE devices SET target_id = ?2, server = ?3, key = ?4, password_enc = COALESCE(?5, password_enc), updated_at = ?6 WHERE name = ?1",
-                params![name, merged.target_id, server, merged.key, enc.as_ref().map(|z| &**z), now],
+                params![name, merged.target_id, server, merged.key, enc.as_deref(), now],
             )
             .map_err(sql)?;
         if n == 0 {

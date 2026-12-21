@@ -32,12 +32,28 @@ impl Harness {
     }
 
     pub async fn start_with(n: u16, extra: &[&str], default_server: bool, token: Option<&str>) -> Self {
-        Self::launch(Path::new(GATEWAY), true, n, extra, default_server, token).await
+        Self::launch_with_env(Path::new(GATEWAY), true, n, extra, default_server, token, &[]).await
+    }
+
+    pub async fn start_with_env(n: u16, extra: &[&str], env_vars: &[(&str, &str)]) -> Self {
+        Self::launch_with_env(Path::new(GATEWAY), true, n, extra, true, Some(TOKEN), env_vars).await
     }
 
     /// `launch` with the usual gateway binary; `mock_command = false` leaves `--client-command`
     /// to the gateway's own default.
     pub async fn launch(exe: &Path, mock_command: bool, n: u16, extra: &[&str], default_server: bool, token: Option<&str>) -> Self {
+        Self::launch_with_env(exe, mock_command, n, extra, default_server, token, &[]).await
+    }
+
+    pub async fn launch_with_env(
+        exe: &Path,
+        mock_command: bool,
+        n: u16,
+        extra: &[&str],
+        default_server: bool,
+        token: Option<&str>,
+        env_vars: &[(&str, &str)],
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("rd-mcp-test-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -70,6 +86,9 @@ impl Harness {
         }
         cmd.args(extra);
         cmd.env("RUST_LOG", "debug").env("MOCK_STATE_FILE", &state_file).env("MOCK_LOG_FILE", &mock_log);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
         // The mock compares its stdin with this file (dummy data a test writes) and reports the result.
         cmd.env("MOCK_EXPECTED_STDIN_FILE", dir.join("stdin.expected"));
         if let Some(t) = token {
@@ -125,14 +144,59 @@ impl Harness {
         std::fs::write(self.dir.join("stdin.expected"), format!("{password}\n")).unwrap();
     }
 
-    /// argv of a live process, from `/proc`.
+    /// argv of a live process (`/proc` on Linux, `ps` on macOS).
     pub fn argv_of(pid: u32) -> Vec<String> {
-        std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-            .unwrap()
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect()
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .unwrap()
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = Command::new("ps")
+                .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    /// Raw environment bytes of a live process (`/proc` on Linux, `ps eww` on macOS).
+    pub fn environ_of(pid: u32) -> Vec<u8> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read(format!("/proc/{pid}/environ")).unwrap()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = Command::new("ps")
+                .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            out.stdout
+        }
+    }
+
+    /// Whether a live (non-zombie) process with `pid` exists.
+    pub fn pid_exists(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            Path::new(&format!("/proc/{pid}")).exists()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe { kill(pid as i32, 0) == 0 }
+        }
     }
 
     pub fn mock_log(&self) -> Vec<String> {
@@ -231,7 +295,7 @@ impl Harness {
     /// Wait until the process no longer exists (the gateway reaped it).
     pub async fn wait_pid_gone(&self, pid: u32) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while Path::new(&format!("/proc/{pid}")).exists() {
+        while Self::pid_exists(pid) {
             assert!(tokio::time::Instant::now() < deadline, "pid {pid} still running");
             tokio::time::sleep(Duration::from_millis(40)).await;
         }

@@ -79,16 +79,53 @@ pub struct Config {
     pub http: bool,
 
     /// Print the MCP host config snippet for this installation (JSON, stdout) and exit.
+    /// Combine with `--mcp-http` to emit a Streamable HTTP MCP client config instead of stdio.
     #[arg(long, conflicts_with_all = ["mcp", "http", "doctor"])]
     pub mcp_config: bool,
 
+    /// Target CLI format for `--mcp-config`: `generic` (default), `claude`, `codex`, `gemini`, `opencode`.
+    #[arg(long, value_name = "CLIENT")]
+    pub mcp_config_client: Option<String>,
+
+    /// Relay MCP JSON-RPC on stdin/stdout to a running `--mcp-socket <PATH>` daemon and exit on EOF.
+    #[arg(long, value_name = "SOCKET", conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config", "doctor"])]
+    pub mcp_stdio: Option<PathBuf>,
+
     /// Check this installation (version, client binary) and exit. Non-zero when something is wrong.
-    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_config"])]
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config"])]
     pub doctor: bool,
 
     /// Serve the tools over MCP on stdio instead of HTTP. No token is needed; `--listen` is unused.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "mcp_http")]
     pub mcp: bool,
+
+    /// Serve MCP over Streamable HTTP at `--mcp-path` (default `/mcp`) on `--listen`.
+    /// May be combined with `--http` to expose both the REST API and Streamable HTTP MCP.
+    #[arg(long)]
+    pub mcp_http: bool,
+
+    /// URL path for the Streamable HTTP MCP endpoint.
+    #[arg(long, default_value = "/mcp")]
+    pub mcp_path: String,
+
+    /// Optional Unix domain socket path (mode 0600) serving MCP JSON-RPC for local multi-client access
+    /// without binding a TCP port (Unix only).
+    #[arg(long)]
+    pub mcp_socket: Option<PathBuf>,
+
+    /// Optional path for content-free rotating step trace JSONL (`steps.jsonl`, mode 0600, 2 MiB rotation).
+    /// Logs action kind, coords, duration, and settle outcome — never typed text, secrets, or screenshots.
+    #[arg(long)]
+    pub step_trace: Option<PathBuf>,
+
+    /// Allowed `Host` headers for Streamable HTTP MCP (comma-separated, e.g. `rd-mcp:8090,localhost`).
+    /// When omitted and bound to loopback, defaults to loopback hosts; use `*` behind a trusted proxy.
+    #[arg(long, value_delimiter = ',')]
+    pub allowed_hosts: Vec<String>,
+
+    /// Bind stdio `--mcp` mode to a named `[[agents]]` policy from `--config`.
+    #[arg(long)]
+    pub agent: Option<String>,
 
     /// HTTP control API bind address. Port 0 picks a free port and prints `LISTENING <addr>` on stdout.
     #[arg(long, default_value = "127.0.0.1:8090")]
@@ -147,6 +184,116 @@ pub struct Config {
     /// store is still empty; default `~/.config/rd-mcp/devices.key`.
     #[arg(long)]
     pub devices_key: Option<std::path::PathBuf>,
+
+    /// Automatically reconnect sessions that drop unexpectedly (with state verification).
+    #[arg(long)]
+    pub auto_reconnect: bool,
+
+    /// Maximum automatic reconnection attempts per disconnect event.
+    #[arg(long, default_value_t = 5)]
+    pub max_reconnect_attempts: u32,
+
+    /// Initial backoff delay before the first automatic reconnect attempt (milliseconds).
+    #[arg(long, default_value_t = 1000)]
+    pub reconnect_backoff_ms: u64,
+
+    /// Maximum exponential backoff delay between reconnect attempts (milliseconds).
+    #[arg(long, default_value_t = 30_000)]
+    pub reconnect_max_backoff_ms: u64,
+
+    /// Directory where QA session recordings are stored (default `~/.local/share/rd-mcp/recordings`).
+    #[arg(long)]
+    pub recordings_dir: Option<std::path::PathBuf>,
+
+    /// Automatically record every new session for QA evidence.
+    #[arg(long)]
+    pub record_all: bool,
+
+    /// Best-effort MP4 export via `ffmpeg` when a session recording stops.
+    #[arg(long)]
+    pub record_video: bool,
+
+    /// Periodic background screenshot interval during QA recording in ms (0 disables timelapse).
+    #[arg(long, default_value_t = 0)]
+    pub record_interval_ms: u64,
+
+    /// Maximum file size in bytes allowed for upload/download file transfers (default 10 MiB).
+    #[arg(long, default_value_t = 10 * 1024 * 1024)]
+    pub max_file_transfer_bytes: usize,
+
+    /// Default screenshot `max_width` applied when the caller does not specify one.
+    #[arg(long)]
+    pub screenshot_max_width: Option<u32>,
+
+    /// Default screenshot JPEG `quality` (1..=100) applied when the caller does not specify one.
+    #[arg(long)]
+    pub screenshot_quality: Option<u8>,
+
+    /// Optional RustDesk Server Pro / `rustdesk-api` base URL (e.g. `https://rustdesk.example.com`)
+    /// for bearer-token auth and address-book device discovery.
+    #[arg(long)]
+    pub rustdesk_api_url: Option<String>,
+
+    /// Optional TLS certificate PEM path to serve HTTPS natively on `--listen`.
+    #[arg(long)]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Optional TLS private key PEM path (required when `--tls-cert` is set).
+    #[arg(long)]
+    pub tls_key: Option<PathBuf>,
+
+    /// Optional JSON file persisting non-secret session metadata across gateway restarts.
+    #[arg(long)]
+    pub sessions_state_file: Option<PathBuf>,
+
+    /// Allow scraping `GET /metrics` without a bearer token (default false: bearer auth required).
+    #[arg(long)]
+    pub metrics_public: bool,
+
+    /// Global approval webhook URL called before sensitive actions for non-admin callers.
+    #[arg(long)]
+    pub approval_webhook: Option<String>,
+
+    /// Print the built-in catalog of supported System-1 decision models (cloud & local) and exit.
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config", "doctor"])]
+    pub list_decision_models: bool,
+
+    /// Download a local decision model preset (e.g. `kev-0.8b`, `bonsai-4b`) or HuggingFace `owner/repo`
+    /// into `--decision-models-dir` and exit.
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config", "doctor", "list_decision_models"])]
+    pub download_decision_model: Option<String>,
+
+    /// Enable the optional System-1 decision model backend (`typesafe`, `local`, or `openai`).
+    #[arg(long)]
+    pub decision_model_provider: Option<String>,
+
+    /// Model preset or ID for the optional decision model (e.g. `jev-latest`, `kev-0.8b`, `kev-4b`, `bonsai-4b`).
+    #[arg(long)]
+    pub decision_model_name: Option<String>,
+
+    /// Override HTTP endpoint URL for the optional decision model.
+    #[arg(long)]
+    pub decision_model_url: Option<String>,
+
+    /// Automatically download missing local decision model weights into `--decision-models-dir` on startup.
+    #[arg(long)]
+    pub decision_model_auto_download: bool,
+
+    /// Directory where downloaded local decision models are stored (default `~/.local/share/rd-mcp/models`).
+    #[arg(long)]
+    pub decision_models_dir: Option<PathBuf>,
+
+    /// Enable semantic safety gating via the decision model for sensitive actions (`terminal`, `file_transfer`, `system_action`).
+    #[arg(long)]
+    pub decision_model_safety_gate: bool,
+
+    /// Per-agent ACL policies loaded from `[[agents]]` in the `--config` TOML file.
+    #[arg(skip)]
+    pub agents: Vec<crate::policy::AgentConfig>,
+
+    /// Resolved optional `[decision_model]` configuration (TOML + CLI overrides).
+    #[arg(skip)]
+    pub decision_model: crate::decision::DecisionModelConfig,
 }
 
 impl Config {
@@ -159,6 +306,36 @@ impl Config {
     pub fn devices_key_path(&self) -> PathBuf {
         self.devices_key.clone().unwrap_or_else(default_devices_key)
     }
+
+    /// Directory for QA session recordings.
+    pub fn recordings_dir_path(&self) -> PathBuf {
+        self.recordings_dir.clone().unwrap_or_else(default_recordings_dir)
+    }
+
+    /// Whether the HTTP REST API routes (`/sessions`, `/devices`, `/kill`, etc.) should be served.
+    /// Always true in HTTP / Streamable-HTTP MCP mode (`!self.mcp`).
+    pub fn serve_rest_api(&self) -> bool {
+        !self.mcp
+    }
+
+    /// Whether Streamable HTTP MCP should be mounted at `mcp_path`.
+    pub fn serve_mcp_http(&self) -> bool {
+        !self.mcp && self.mcp_http
+    }
+}
+
+/// `~/.local/share/rd-mcp/recordings`.
+pub fn default_recordings_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".local")
+                .join("share")
+        })
+        .join(PRODUCT_NAME)
+        .join("recordings")
 }
 
 /// `~/.config/rd-mcp/devices.db`.
@@ -192,6 +369,31 @@ struct FileConfig {
     server: Option<ServerSection>,
     devices_db: Option<PathBuf>,
     devices_key: Option<PathBuf>,
+    mcp_http: Option<bool>,
+    mcp_path: Option<String>,
+    mcp_socket: Option<PathBuf>,
+    step_trace: Option<PathBuf>,
+    allowed_hosts: Option<Vec<String>>,
+    auto_reconnect: Option<bool>,
+    max_reconnect_attempts: Option<u32>,
+    reconnect_backoff_ms: Option<u64>,
+    reconnect_max_backoff_ms: Option<u64>,
+    recordings_dir: Option<PathBuf>,
+    record_all: Option<bool>,
+    record_video: Option<bool>,
+    record_interval_ms: Option<u64>,
+    max_file_transfer_bytes: Option<usize>,
+    screenshot_max_width: Option<u32>,
+    screenshot_quality: Option<u8>,
+    rustdesk_api_url: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    sessions_state_file: Option<PathBuf>,
+    metrics_public: Option<bool>,
+    approval_webhook: Option<String>,
+    #[serde(default)]
+    agents: Vec<crate::policy::AgentConfig>,
+    decision_model: Option<crate::decision::DecisionModelConfig>,
 }
 
 /// `[server]` in the config file: device-level RustDesk settings.
@@ -217,8 +419,10 @@ impl Config {
         let mut cfg = Config::from_arg_matches(&matches).map_err(|e| e.to_string())?;
         let from_cli = |name: &str| matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine);
         let Some(path) = cfg.config.clone() else {
+            cfg.apply_decision_cli_overrides(&from_cli)?;
             cfg.apply_default_client_command()?;
             cfg.check_client_command()?;
+            cfg.validate_extra()?;
             return Ok(cfg);
         };
         let text = std::fs::read_to_string(&path).map_err(|e| format!("--config {}: cannot read: {e}", path.display()))?;
@@ -230,10 +434,63 @@ impl Config {
             return Err(format!("--config {}: [server] key contains a NUL byte", path.display()));
         }
         cfg.apply_file(file, &from_cli);
+        cfg.apply_decision_cli_overrides(&from_cli)?;
         cfg.ws_ports().map_err(|e| format!("--config {}: {e}", path.display()))?;
         cfg.apply_default_client_command()?;
         cfg.check_client_command()?;
+        cfg.validate_extra()?;
         Ok(cfg)
+    }
+
+    fn validate_extra(&self) -> Result<(), String> {
+        if let Some(q) = self.screenshot_quality {
+            if !(1..=100).contains(&q) {
+                return Err("screenshot_quality must be between 1 and 100".into());
+            }
+        }
+        if !self.mcp_path.starts_with('/') {
+            return Err("mcp_path must start with '/'".into());
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err("both --tls-cert and --tls-key must be set together".into());
+        }
+        if let Some(url) = self.rustdesk_api_url.as_deref() {
+            crate::rustdesk_api::RustDeskApiClient::new(url)?;
+        }
+        if let Some(url) = self.approval_webhook.as_deref() {
+            crate::policy::validate_webhook_url(url)?;
+        }
+        // Validate agent configs early so startup fails cleanly on bad TOML policies.
+        crate::policy::PolicyRegistry::build(&self.token, &self.agents)?;
+        if !self.list_decision_models && self.download_decision_model.is_none() {
+            self.decision_model.validate()?;
+        }
+        Ok(())
+    }
+
+    fn apply_decision_cli_overrides(&mut self, from_cli: &impl Fn(&str) -> bool) -> Result<(), String> {
+        if let Some(p) = self.decision_model_provider.as_deref() {
+            self.decision_model.provider = crate::decision::DecisionProvider::parse(p)?;
+            self.decision_model.enabled = true;
+        }
+        if let Some(m) = self.decision_model_name.clone() {
+            self.decision_model.model = Some(m);
+            self.decision_model.enabled = true;
+        }
+        if let Some(u) = self.decision_model_url.clone() {
+            self.decision_model.base_url = Some(u);
+            self.decision_model.enabled = true;
+        }
+        if from_cli("decision_model_auto_download") {
+            self.decision_model.auto_download = self.decision_model_auto_download;
+        }
+        if let Some(d) = self.decision_models_dir.clone() {
+            self.decision_model.models_dir = Some(d);
+        }
+        if from_cli("decision_model_safety_gate") {
+            self.decision_model.safety_gate = self.decision_model_safety_gate;
+        }
+        Ok(())
     }
 
     /// Refuse a client command template that names `{password}`. `--doctor` is exempt here: it
@@ -295,6 +552,78 @@ impl Config {
         if let (Some(v), false) = (file.devices_key, from_cli("devices_key")) {
             self.devices_key = Some(v);
         }
+        if let (Some(v), false) = (file.mcp_http, from_cli("mcp_http")) {
+            self.mcp_http = v;
+        }
+        if let (Some(v), false) = (file.mcp_path, from_cli("mcp_path")) {
+            self.mcp_path = v;
+        }
+        if let (Some(v), false) = (file.mcp_socket, from_cli("mcp_socket")) {
+            self.mcp_socket = Some(v);
+        }
+        if let (Some(v), false) = (file.step_trace, from_cli("step_trace")) {
+            self.step_trace = Some(v);
+        }
+        if let (Some(v), false) = (file.allowed_hosts, from_cli("allowed_hosts")) {
+            self.allowed_hosts = v;
+        }
+        if let (Some(v), false) = (file.auto_reconnect, from_cli("auto_reconnect")) {
+            self.auto_reconnect = v;
+        }
+        if let (Some(v), false) = (file.max_reconnect_attempts, from_cli("max_reconnect_attempts")) {
+            self.max_reconnect_attempts = v;
+        }
+        if let (Some(v), false) = (file.reconnect_backoff_ms, from_cli("reconnect_backoff_ms")) {
+            self.reconnect_backoff_ms = v;
+        }
+        if let (Some(v), false) = (file.reconnect_max_backoff_ms, from_cli("reconnect_max_backoff_ms")) {
+            self.reconnect_max_backoff_ms = v;
+        }
+        if let (Some(v), false) = (file.recordings_dir, from_cli("recordings_dir")) {
+            self.recordings_dir = Some(v);
+        }
+        if let (Some(v), false) = (file.record_all, from_cli("record_all")) {
+            self.record_all = v;
+        }
+        if let (Some(v), false) = (file.record_video, from_cli("record_video")) {
+            self.record_video = v;
+        }
+        if let (Some(v), false) = (file.record_interval_ms, from_cli("record_interval_ms")) {
+            self.record_interval_ms = v;
+        }
+        if let (Some(v), false) = (file.max_file_transfer_bytes, from_cli("max_file_transfer_bytes")) {
+            self.max_file_transfer_bytes = v;
+        }
+        if let (Some(v), false) = (file.screenshot_max_width, from_cli("screenshot_max_width")) {
+            self.screenshot_max_width = Some(v);
+        }
+        if let (Some(v), false) = (file.screenshot_quality, from_cli("screenshot_quality")) {
+            self.screenshot_quality = Some(v);
+        }
+        if let (Some(v), false) = (file.rustdesk_api_url, from_cli("rustdesk_api_url")) {
+            self.rustdesk_api_url = Some(v);
+        }
+        if let (Some(v), false) = (file.tls_cert, from_cli("tls_cert")) {
+            self.tls_cert = Some(v);
+        }
+        if let (Some(v), false) = (file.tls_key, from_cli("tls_key")) {
+            self.tls_key = Some(v);
+        }
+        if let (Some(v), false) = (file.sessions_state_file, from_cli("sessions_state_file")) {
+            self.sessions_state_file = Some(v);
+        }
+        if let (Some(v), false) = (file.metrics_public, from_cli("metrics_public")) {
+            self.metrics_public = v;
+        }
+        if let (Some(v), false) = (file.approval_webhook, from_cli("approval_webhook")) {
+            self.approval_webhook = Some(v);
+        }
+        if !file.agents.is_empty() {
+            self.agents = file.agents;
+        }
+        if let Some(dm) = file.decision_model {
+            self.decision_model = dm;
+        }
     }
 
     /// Parsed WebSocket port range (inclusive).
@@ -320,13 +649,31 @@ impl Config {
     }
 }
 
-/// A RustDesk ID as the gateway accepts it: 1–32 ASCII letters or digits, no spaces.
+/// True when `id` is a direct-IP target (`1.2.3.4`, `1.2.3.4:21118`, `[::1]`, `[::1]:21118`).
+pub fn is_direct_ip(id: &str) -> bool {
+    if id.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if id.parse::<std::net::SocketAddr>().is_ok() {
+        return true;
+    }
+    if id.starts_with('[') && id.ends_with(']') && id.len() > 2 {
+        return id[1..id.len() - 1].parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    false
+}
+
+/// A RustDesk ID as the gateway accepts it: 1–32 ASCII letters/digits (no spaces), OR a direct-IP
+/// address (`ip` / `ip:port` / `[ipv6]:port`).
 pub fn validate_target_id(id: &str) -> Result<(), String> {
+    if is_direct_ip(id) {
+        return Ok(());
+    }
     if id.is_empty() || id.len() > 32 {
         return Err("target_id must be 1..=32 characters".into());
     }
     if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err("target_id must be a RustDesk ID without spaces (letters and digits only)".into());
+        return Err("target_id must be a RustDesk ID without spaces (letters and digits only) or a direct IP[:port]".into());
     }
     Ok(())
 }
