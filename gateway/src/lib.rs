@@ -12,6 +12,7 @@ pub mod http;
 pub mod lease;
 pub mod mcp;
 pub mod manager;
+pub mod self_update;
 pub mod session;
 pub mod timeutil;
 

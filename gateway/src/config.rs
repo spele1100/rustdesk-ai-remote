@@ -83,8 +83,41 @@ pub struct Config {
     pub mcp_config: bool,
 
     /// Check this installation (version, client binary) and exit. Non-zero when something is wrong.
-    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_config"])]
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_config", "self_update"])]
     pub doctor: bool,
+
+    /// Self-update rd-mcp (and sibling binaries) from GitHub Releases (or `--update-url`).
+    /// The default repository is compiled in via `RDMCP_UPDATE_REPO` (build.rs).
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_config", "doctor"])]
+    pub self_update: bool,
+
+    /// Check whether a newer release is available without installing (with `--self-update`).
+    #[arg(long)]
+    pub self_update_check: bool,
+
+    /// Force self-update even if already on the latest version or managed by Homebrew.
+    #[arg(long)]
+    pub self_update_force: bool,
+
+    /// Install a specific release tag (e.g. `v0.2.0`) with `--self-update`.
+    #[arg(long)]
+    pub self_update_version: Option<String>,
+
+    /// Override the GitHub `owner/repo` used by `--self-update`.
+    #[arg(long)]
+    pub update_repo: Option<String>,
+
+    /// Override the release metadata base URL used by `--self-update`.
+    #[arg(long)]
+    pub update_url: Option<String>,
+
+    /// Install directly from a local `.tar.gz` archive instead of downloading (with `--self-update`).
+    #[arg(long, value_name = "TARBALL")]
+    pub self_update_from: Option<PathBuf>,
+
+    /// Override the destination installation directory for `--self-update`.
+    #[arg(long, value_name = "DIR")]
+    pub install_to: Option<PathBuf>,
 
     /// Serve the tools over MCP on stdio instead of HTTP. No token is needed; `--listen` is unused.
     #[arg(long)]

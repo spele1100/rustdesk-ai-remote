@@ -24,6 +24,33 @@ fn main() {
         let _ = std::io::stdout().flush();
         std::process::exit(if ok { 0 } else { 1 });
     }
+    if cfg.self_update {
+        let mut opts = rd_mcp::self_update::SelfUpdateOptions::default();
+        if let Some(r) = cfg.update_repo.clone() {
+            opts.repo = r;
+        }
+        if let Some(u) = cfg.update_url.clone() {
+            opts.base_url = Some(u);
+        }
+        opts.target_version = cfg.self_update_version.clone();
+        opts.check_only = cfg.self_update_check;
+        opts.force = cfg.self_update_force;
+        opts.from_archive = cfg.self_update_from.clone();
+        opts.install_to = cfg.install_to.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut stdout = std::io::stdout().lock();
+        let res = rt.block_on(rd_mcp::self_update::run(opts, &mut stdout));
+        use std::io::Write;
+        let _ = stdout.flush();
+        if let Err(e) = res {
+            eprintln!("rd-mcp: self-update failed: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     // The MCP stdio mode has no listener: whoever owns the pipe owns the server. No token needed.
     if !cfg.mcp && cfg.token.trim().is_empty() {
         eprintln!("rd-mcp: RDAI_TOKEN is not set; refusing to start");
