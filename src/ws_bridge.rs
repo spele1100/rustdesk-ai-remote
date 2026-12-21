@@ -54,9 +54,14 @@ impl Platform {
 #[derive(Debug, PartialEq, serde::Deserialize)]
 #[serde(tag = "type")]
 pub enum WsCommand {
-    /// Move mouse to (x, y).
+    /// Move mouse to (x, y), optionally carrying a held mouse button mask (e.g. during drag_path).
     #[serde(rename = "mousemove")]
-    MouseMove { x: i32, y: i32 },
+    MouseMove {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: Option<String>,
+    },
     /// Left click at (x, y).
     ///
     /// The four modifiers are optional and default to `false` (live 2026-12-12: `{"type":"click",
@@ -138,9 +143,13 @@ pub enum WsCommand {
     /// a single character) or a numeric key code (the earlier, and still accepted, form).
     #[serde(rename = "keypress")]
     KeyPress { key: String },
-    /// Type text.
+    /// Type text. Set `shift_enter_newlines` to send `Shift+Return` for `\n` instead of raw newlines.
     #[serde(rename = "type")]
-    Type { text: String },
+    Type {
+        text: String,
+        #[serde(default)]
+        shift_enter_newlines: bool,
+    },
     /// Hotkey combination (platform-independent ControlKey).
     /// modifiers: ["ctrl", "alt", "shift", "meta", "rctrl", "ralt", "rshift", "rwin"]
     /// key: "enter", "tab", "escape", "f1"-"f12", "up", "down", "left", "right",
@@ -198,10 +207,118 @@ pub enum WsCommand {
     #[serde(rename = "release_all")]
     ReleaseAll,
     /// Take screenshot.
-    /// Optional fields: `max_width` (downscale keeping aspect ratio, 0/absent =
-    /// original size), `format` ("jpeg", default, or "png").
+    /// Optional fields: `max_width`, `max_height` (downscale keeping aspect ratio, 0/absent =
+    /// original size), `format` ("jpeg", default, or "png"), `quality` (JPEG quality 1..=100).
     #[serde(rename = "screenshot")]
-    Screenshot { max_width: Option<u32>, format: Option<String> },
+    Screenshot {
+        #[serde(default)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        max_height: Option<u32>,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        quality: Option<u8>,
+    },
+    /// Read the latest remote clipboard (text and optional base64 PNG image).
+    #[serde(rename = "clipboard_get")]
+    ClipboardGet,
+    /// Write text and/or a base64 PNG image to the remote clipboard.
+    #[serde(rename = "clipboard_set")]
+    ClipboardSet {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        image_base64: Option<String>,
+    },
+    /// Switch active remote display index (0-based).
+    #[serde(rename = "switch_display")]
+    SwitchDisplay { display: i32 },
+    /// Remote system action (`lock_screen`, `ctrl_alt_del`, `restart`).
+    #[serde(rename = "system_action")]
+    SystemAction { action: String },
+    /// Execute a command on the remote terminal (`ConnType::TERMINAL`).
+    #[serde(rename = "terminal_exec")]
+    TerminalExec {
+        command: String,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Open or ensure an interactive PTY session on `ConnType::TERMINAL`.
+    #[serde(rename = "terminal_open")]
+    TerminalOpen {
+        #[serde(default)]
+        rows: Option<i32>,
+        #[serde(default)]
+        cols: Option<i32>,
+    },
+    /// Write raw text/input to the open interactive PTY session.
+    #[serde(rename = "terminal_write")]
+    TerminalWrite { data: String },
+    /// Read buffered output from the open interactive PTY session.
+    #[serde(rename = "terminal_read")]
+    TerminalRead {
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Close the interactive PTY session.
+    #[serde(rename = "terminal_close")]
+    TerminalClose,
+    /// List entries in a remote directory.
+    #[serde(rename = "file_list")]
+    FileList {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        include_hidden: bool,
+    },
+    /// Download a remote file (returns base64 data).
+    #[serde(rename = "file_download")]
+    FileDownload {
+        path: String,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
+    /// Upload a base64-encoded file to a remote path.
+    #[serde(rename = "file_upload")]
+    FileUpload {
+        path: String,
+        data_base64: String,
+    },
+    /// Create a directory on the remote machine.
+    #[serde(rename = "file_mkdir")]
+    FileMkdir { path: String },
+    /// Remove a file on the remote machine.
+    #[serde(rename = "file_remove")]
+    FileRemove { path: String },
+}
+
+/// Request sent from the WS bridge to the headless client's terminal worker.
+pub enum TerminalOp {
+    Exec { command: String, timeout_ms: u64 },
+    Open { rows: i32, cols: i32 },
+    Write { data: String },
+    Read { timeout_ms: u64 },
+    Close,
+}
+
+pub struct TerminalOpRequest {
+    pub op: TerminalOp,
+    pub reply: tokio::sync::oneshot::Sender<serde_json::Value>,
+}
+
+/// Request sent from the WS bridge to the headless client's file-transfer worker.
+pub enum FileOp {
+    List { path: String, include_hidden: bool },
+    Download { path: String, max_bytes: usize },
+    Upload { path: String, data_base64: String },
+    Mkdir { path: String },
+    Remove { path: String },
+}
+
+pub struct FileOpRequest {
+    pub op: FileOp,
+    pub reply: tokio::sync::oneshot::Sender<serde_json::Value>,
 }
 
 /// What a `nav` command does on the Android peer.
@@ -239,10 +356,18 @@ pub fn frame_png_path() -> String {
 struct FrameState {
     /// When the most recent video frame batch was received.
     batch_at: Option<std::time::Instant>,
+    /// Monotonic counter incremented on every incoming video frame batch.
+    generation: u64,
     /// Set once a frame has been decoded successfully at least once.
     decoded: bool,
+    /// Generation of the currently decoded frame.
+    decoded_generation: u64,
     /// When the newest frame contained in the decoded image was received.
     decoded_frame_at: Option<std::time::Instant>,
+    /// Cached decoded PNG bytes for `decoded_generation` (avoids re-reading disk).
+    png_bytes: Option<Vec<u8>>,
+    /// Cached re-encoded image bytes keyed by `(generation, out_w, out_h, format, quality)`.
+    encoded_cache: Option<((u64, i32, i32, String, Option<u8>), Vec<u8>)>,
     w: i32,
     h: i32,
 }
@@ -340,16 +465,29 @@ pub struct WsBridge {
     status: Arc<RwLock<SessionStatus>>,
     pointer: Arc<RwLock<(i32, i32)>>,
     held: Arc<Mutex<Vec<String>>>,
+    clipboard_text: Arc<RwLock<String>>,
+    clipboard_image_b64: Arc<RwLock<Option<String>>>,
+    active_display: Arc<RwLock<i32>>,
     frame_decode_tx: Arc<Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), String>>>>>>,
     frame_decode_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<Result<(), String>>>>>>,
+    file_op_tx: Arc<Mutex<Option<mpsc::UnboundedSender<FileOpRequest>>>>,
+    file_op_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<FileOpRequest>>>>,
+    terminal_op_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TerminalOpRequest>>>>,
+    terminal_op_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<TerminalOpRequest>>>>,
 }
 
 impl WsBridge {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (ftx, frx) = mpsc::unbounded_channel();
+        let (ttx, trx) = mpsc::unbounded_channel();
         Self {
             frame_decode_tx: Arc::new(Mutex::new(Some(tx))),
             frame_decode_rx: Arc::new(Mutex::new(Some(rx))),
+            file_op_tx: Arc::new(Mutex::new(Some(ftx))),
+            file_op_rx: Arc::new(Mutex::new(Some(frx))),
+            terminal_op_tx: Arc::new(Mutex::new(Some(ttx))),
+            terminal_op_rx: Arc::new(Mutex::new(Some(trx))),
             command_tx: Arc::new(Mutex::new(None)),
             screen_sizes: Arc::new(RwLock::new(HashMap::new())),
             peer_platform: Arc::new(RwLock::new(Platform::Unknown)),
@@ -360,7 +498,68 @@ impl WsBridge {
             status: Arc::new(RwLock::new(SessionStatus::default())),
             pointer: Arc::new(RwLock::new((0, 0))),
             held: Arc::new(Mutex::new(Vec::new())),
+            clipboard_text: Arc::new(RwLock::new(String::new())),
+            clipboard_image_b64: Arc::new(RwLock::new(None)),
+            active_display: Arc::new(RwLock::new(0)),
         }
+    }
+
+    pub fn set_active_display(&self, idx: i32) {
+        *self.active_display.write().unwrap() = idx;
+    }
+
+    pub fn get_active_display(&self) -> i32 {
+        *self.active_display.read().unwrap()
+    }
+
+    pub fn set_clipboard_text(&self, text: String) {
+        *self.clipboard_text.write().unwrap() = text;
+    }
+
+    pub fn get_clipboard_text(&self) -> String {
+        self.clipboard_text.read().unwrap().clone()
+    }
+
+    pub fn set_clipboard_image_b64(&self, b64: Option<String>) {
+        *self.clipboard_image_b64.write().unwrap() = b64;
+    }
+
+    pub fn get_clipboard_image_b64(&self) -> Option<String> {
+        self.clipboard_image_b64.read().unwrap().clone()
+    }
+
+    pub fn take_terminal_op_requests(&self) -> mpsc::UnboundedReceiver<TerminalOpRequest> {
+        self.terminal_op_rx.lock().unwrap().take().expect("terminal op requests are taken once")
+    }
+
+    pub fn request_terminal_op(&self, op: TerminalOp) -> Option<tokio::sync::oneshot::Receiver<serde_json::Value>> {
+        if self.terminal_op_rx.lock().unwrap().is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.terminal_op_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|t| t.send(TerminalOpRequest { op, reply: tx }).is_ok())
+            .map(|_| rx)
+    }
+
+    pub fn take_file_op_requests(&self) -> mpsc::UnboundedReceiver<FileOpRequest> {
+        self.file_op_rx.lock().unwrap().take().expect("file op requests are taken once")
+    }
+
+    pub fn request_file_op(&self, op: FileOp) -> Option<tokio::sync::oneshot::Receiver<serde_json::Value>> {
+        if self.file_op_rx.lock().unwrap().is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.file_op_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|t| t.send(FileOpRequest { op, reply: tx }).is_ok())
+            .map(|_| rx)
     }
 
     pub fn set_command_sender(&self, tx: mpsc::UnboundedSender<WsCommand>) {
@@ -488,7 +687,13 @@ impl WsBridge {
         } else {
             serde_json::Value::String(platform.to_string())
         };
-        let screen = self.get_screen_size(0).map(|(w, h)| serde_json::json!([w, h])).unwrap_or(serde_json::Value::Null);
+        let active = self.get_active_display().max(0) as usize;
+        let screen = self
+            .get_screen_size(active)
+            .or_else(|| self.get_screen_size(0))
+            .map(|(w, h)| serde_json::json!([w, h]))
+            .unwrap_or(serde_json::Value::Null);
+        let displays = self.get_peer_info().get("displays").cloned().unwrap_or(serde_json::Value::Null);
         let target_id = self.target_id.read().unwrap().clone();
         let server = self.server.read().unwrap().clone();
         let mut resp = serde_json::json!({
@@ -499,6 +704,9 @@ impl WsBridge {
             "direct": status.direct,
             "peer_platform": platform,
             "screen": screen,
+            "active_display": self.get_active_display(),
+            "displays": displays,
+            "frame_gen": self.frame_generation(),
             "last_frame_age_ms": self.last_frame_age_ms(),
             "login_error": status.login_error.clone(),
         });
@@ -508,10 +716,22 @@ impl WsBridge {
         resp
     }
 
+    /// Current monotonic frame batch generation (0 before any frame arrives).
+    pub fn frame_generation(&self) -> u64 {
+        self.frame.lock().unwrap().generation
+    }
+
+    /// True when the latest received frame batch has already been decoded.
+    pub fn is_decoded_current(&self) -> bool {
+        let frame = self.frame.lock().unwrap();
+        frame.decoded && frame.generation > 0 && frame.decoded_generation == frame.generation
+    }
+
     /// Record that a video frame batch (w x h) was just received.
     pub fn note_frame_batch(&self, w: i32, h: i32) {
         let mut frame = self.frame.lock().unwrap();
         frame.batch_at = Some(std::time::Instant::now());
+        frame.generation = frame.generation.saturating_add(1);
         if w > 0 && h > 0 {
             frame.w = w;
             frame.h = h;
@@ -526,7 +746,30 @@ impl WsBridge {
         if frame.decoded_frame_at.map_or(true, |t| frame_at > t) {
             frame.decoded = true;
             frame.decoded_frame_at = Some(frame_at);
+            frame.decoded_generation = frame.generation;
         }
+    }
+
+    /// Record a decoded frame along with its generation and in-memory PNG bytes.
+    pub fn note_frame_decoded_bytes(&self, frame_at: std::time::Instant, gen: u64, png_bytes: Vec<u8>) {
+        let mut frame = self.frame.lock().unwrap();
+        if gen >= frame.decoded_generation && frame.decoded_frame_at.map_or(true, |t| frame_at >= t) {
+            frame.decoded = true;
+            frame.decoded_frame_at = Some(frame_at);
+            frame.decoded_generation = gen;
+            frame.png_bytes = Some(png_bytes);
+            frame.encoded_cache = None;
+        }
+    }
+
+    /// Invalidate cached decoded frame bytes (e.g. after switching displays).
+    pub fn invalidate_decoded_frame(&self) {
+        let mut frame = self.frame.lock().unwrap();
+        frame.generation = frame.generation.wrapping_add(1);
+        frame.decoded = false;
+        frame.decoded_frame_at = None;
+        frame.png_bytes = None;
+        frame.encoded_cache = None;
     }
 
     /// Milliseconds since the newest frame contained in the decoded image, or
@@ -562,37 +805,82 @@ impl WsBridge {
     /// Build the reply to a `screenshot` request by encoding the latest
     /// decoded frame with ffmpeg. Blocking (runs ffmpeg); call from a blocking
     /// task.
-    pub fn screenshot_reply(&self, max_width: u32, format: &str) -> Result<serde_json::Value, String> {
+    pub fn screenshot_reply(
+        &self,
+        max_width: u32,
+        max_height: u32,
+        format: &str,
+        quality: Option<u8>,
+    ) -> Result<serde_json::Value, String> {
         use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
         let format = if format.eq_ignore_ascii_case("png") { "png" } else { "jpeg" };
-        let (w, h) = {
+        let (w, h, decoded_gen, cached_png) = {
             let frame = self.frame.lock().unwrap();
             if !frame.decoded {
                 return Err("No frame yet".to_owned());
             }
-            (frame.w, frame.h)
+            (frame.w, frame.h, frame.decoded_generation, frame.png_bytes.clone())
         };
-        let (out_w, out_h) = if max_width > 0 && w > max_width as i32 {
-            let out_w = max_width as i32;
-            let out_h = ((h as f64) * (out_w as f64) / (w as f64)).round().max(1.0) as i32;
-            (out_w, out_h)
+        let mut scale = 1.0_f64;
+        if max_width > 0 && w > max_width as i32 {
+            scale = scale.min(max_width as f64 / w as f64);
+        }
+        if max_height > 0 && h > max_height as i32 {
+            scale = scale.min(max_height as f64 / h as f64);
+        }
+        let (out_w, out_h) = if scale < 1.0 {
+            (
+                ((w as f64) * scale).round().max(1.0) as i32,
+                ((h as f64) * scale).round().max(1.0) as i32,
+            )
         } else {
             (w, h)
         };
+        let cache_key = (decoded_gen, out_w, out_h, format.to_string(), quality);
+        let cached_encoded = {
+            let frame = self.frame.lock().unwrap();
+            frame
+                .encoded_cache
+                .as_ref()
+                .filter(|(k, _)| *k == cache_key)
+                .map(|(_, v)| v.clone())
+        };
         let src = frame_png_path();
-        let data: Vec<u8> = if format == "png" && (out_w, out_h) == (w, h) {
-            std::fs::read(&src).map_err(|e| format!("Reading frame failed: {}", e))?
+        let data: Vec<u8> = if let Some(hit) = cached_encoded {
+            hit
+        } else if format == "png" && (out_w, out_h) == (w, h) {
+            match cached_png {
+                Some(bytes) => bytes,
+                None => std::fs::read(&src).map_err(|e| format!("Reading frame failed: {}", e))?,
+            }
         } else {
             static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let req_id = REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = format!("/tmp/headless-{}-req-{}.{}", std::process::id(), req_id, format);
-            let mut args: Vec<String> = vec!["-y".into(), "-i".into(), src];
+            let req_in = if let Some(ref png) = cached_png {
+                let p = format!("/tmp/headless-{}-in-{}.png", std::process::id(), req_id);
+                std::fs::write(&p, png)
+                    .map_err(|e| format!("Writing temp input frame failed: {}", e))?;
+                Some(p)
+            } else {
+                None
+            };
+            let input_path = req_in.clone().unwrap_or(src);
+            let mut args: Vec<String> = vec!["-y".into(), "-i".into(), input_path];
             if (out_w, out_h) != (w, h) {
                 args.push("-vf".into());
                 args.push(format!("scale={}:{}", out_w, out_h));
             }
+            // Map JPEG quality (1..=100) to ffmpeg -q:v (31 worst .. 2 best); default 3 (~85%).
+            let qv = match quality {
+                Some(q) => {
+                    let q = q.clamp(1, 100) as u32;
+                    (31 - ((q - 1) * 29 / 99)).clamp(2, 31)
+                }
+                None => 3,
+            };
             args.push("-q:v".into());
-            args.push("3".into());
+            args.push(qv.to_string());
             args.push("-f".into());
             args.push("image2".into());
             args.push("-update".into());
@@ -609,15 +897,26 @@ impl WsBridge {
                 Err(e) => Err(format!("Frame encode failed to start: {}", e)),
             };
             let _ = std::fs::remove_file(&tmp);
-            result?
+            if let Some(p) = req_in {
+                let _ = std::fs::remove_file(&p);
+            }
+            let encoded = result?;
+            let mut frame = self.frame.lock().unwrap();
+            if frame.decoded_generation == decoded_gen {
+                frame.encoded_cache = Some((cache_key, encoded.clone()));
+            }
+            encoded
         };
         let age_ms = self.last_frame_age_ms().unwrap_or(0);
+        let bytes = data.len();
         Ok(serde_json::json!({
             "type": "screenshot",
             "format": format,
             "width": out_w,
             "height": out_h,
+            "frame_gen": decoded_gen,
             "age_ms": age_ms,
+            "bytes": bytes,
             "data": STANDARD.encode(data),
         }))
     }
@@ -627,14 +926,16 @@ impl WsBridge {
     pub fn parse_modifier(name: &str) -> Option<base::message_proto::ControlKey> {
         use base::message_proto::ControlKey;
         match name.to_lowercase().as_str() {
-            "ctrl" | "control" => Some(ControlKey::Control),
-            "alt" | "menu" => Some(ControlKey::Alt),
-            "shift" => Some(ControlKey::Shift),
-            "meta" | "super" | "cmd" | "command" => Some(ControlKey::Meta),
+            "ctrl" | "control" | "lctrl" | "lcontrol" => Some(ControlKey::Control),
+            "alt" | "menu" | "lalt" | "option" | "opt" => Some(ControlKey::Alt),
+            "shift" | "lshift" => Some(ControlKey::Shift),
+            "meta" | "super" | "cmd" | "command" | "win" | "lwin" | "lmeta" | "lcommand" => {
+                Some(ControlKey::Meta)
+            }
             "rctrl" | "rcontrol" => Some(ControlKey::RControl),
-            "ralt" => Some(ControlKey::RAlt),
+            "ralt" | "roption" => Some(ControlKey::RAlt),
             "rshift" => Some(ControlKey::RShift),
-            "rwin" => Some(ControlKey::RWin),
+            "rwin" | "rcommand" | "rmeta" => Some(ControlKey::RWin),
             _ => None,
         }
     }
@@ -696,7 +997,7 @@ impl WsBridge {
             "rctrl" => Some(ControlKey::RControl),
             "rshift" => Some(ControlKey::RShift),
             "lockscreen" => Some(ControlKey::LockScreen),
-            _ => None,
+            other => Self::parse_modifier(other),
         }
     }
 }
@@ -748,7 +1049,7 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                         match serde_json::from_str::<WsCommand>(&text) {
                             Ok(cmd) => {
                                 match &cmd {
-                                    WsCommand::Screenshot { max_width, format } => {
+                                    WsCommand::Screenshot { max_width, max_height, format, quality } => {
                                         if !bridge.is_connected() {
                                             let err = serde_json::json!({"type": "error", "message": "No active session"});
                                             if ws_tx.send(Message::Text(err.to_string())).await.is_err() {
@@ -757,7 +1058,9 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                             continue;
                                         }
                                         let max_width = max_width.unwrap_or(0);
+                                        let max_height = max_height.unwrap_or(0);
                                         let format = format.clone().unwrap_or_default();
+                                        let quality = *quality;
                                         // Frames are decoded only on request: decoding a whole GOP
                                         // is far too slow to do for every batch. With no loop
                                         // holding the other end the reply is an error at once.
@@ -779,7 +1082,7 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                         let b = bridge.clone();
                                         // ffmpeg runs outside the async event loop
                                         let res = tokio::task::spawn_blocking(move || {
-                                            b.screenshot_reply(max_width, &format)
+                                            b.screenshot_reply(max_width, max_height, &format, quality)
                                         })
                                         .await;
                                         let resp = match res {
@@ -787,6 +1090,133 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                             Ok(Err(msg)) => serde_json::json!({"type": "error", "message": msg}),
                                             Err(e) => serde_json::json!({"type": "error", "message": format!("Screenshot task failed: {}", e)}),
                                         };
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::ClipboardGet => {
+                                        let resp = if bridge.is_connected() {
+                                            let mut v = serde_json::json!({
+                                                "type": "clipboard",
+                                                "text": bridge.get_clipboard_text(),
+                                            });
+                                            if let Some(img) = bridge.get_clipboard_image_b64() {
+                                                v["image_base64"] = serde_json::Value::String(img);
+                                            }
+                                            v
+                                        } else {
+                                            serde_json::json!({"type": "error", "message": "No active session"})
+                                        };
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalExec { command, timeout_ms } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Exec {
+                                                command: command.clone(),
+                                                timeout_ms: timeout_ms.unwrap_or(15_000),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalOpen { rows, cols } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Open {
+                                                rows: rows.unwrap_or(24),
+                                                cols: cols.unwrap_or(80),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalWrite { data } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Write { data: data.clone() },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalRead { timeout_ms } => {
+                                        let resp = dispatch_terminal_op(
+                                            &bridge,
+                                            TerminalOp::Read {
+                                                timeout_ms: timeout_ms.unwrap_or(1_500),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::TerminalClose => {
+                                        let resp = dispatch_terminal_op(&bridge, TerminalOp::Close).await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::FileList { path, include_hidden } => {
+                                        let resp = dispatch_file_op(
+                                            &bridge,
+                                            FileOp::List { path: path.clone(), include_hidden: *include_hidden },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::FileDownload { path, max_bytes } => {
+                                        let resp = dispatch_file_op(
+                                            &bridge,
+                                            FileOp::Download {
+                                                path: path.clone(),
+                                                max_bytes: max_bytes.unwrap_or(10 * 1024 * 1024),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::FileUpload { path, data_base64 } => {
+                                        let resp = dispatch_file_op(
+                                            &bridge,
+                                            FileOp::Upload {
+                                                path: path.clone(),
+                                                data_base64: data_base64.clone(),
+                                            },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::FileMkdir { path } => {
+                                        let resp = dispatch_file_op(
+                                            &bridge,
+                                            FileOp::Mkdir { path: path.clone() },
+                                        )
+                                        .await;
+                                        if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WsCommand::FileRemove { path } => {
+                                        let resp = dispatch_file_op(
+                                            &bridge,
+                                            FileOp::Remove { path: path.clone() },
+                                        )
+                                        .await;
                                         if ws_tx.send(Message::Text(resp.to_string())).await.is_err() {
                                             return;
                                         }
@@ -830,7 +1260,7 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                                         }
                                     }
                                     _ => {
-                                        if !bridge.send_command(cmd) {
+                                        if !bridge.is_connected() || !bridge.send_command(cmd) {
                                             let err = serde_json::json!({"type": "error", "message": "No active session"});
                                             if ws_tx.send(Message::Text(err.to_string())).await.is_err() {
                                                 return;
@@ -865,6 +1295,38 @@ async fn handle_ws_client(bridge: WsBridge, stream: tokio::net::TcpStream) {
                 }
             }
         }
+    }
+}
+
+const FILE_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(28);
+
+async fn dispatch_file_op(bridge: &WsBridge, op: FileOp) -> serde_json::Value {
+    if !bridge.is_connected() {
+        return serde_json::json!({"type": "error", "message": "No active session"});
+    }
+    let Some(rx) = bridge.request_file_op(op) else {
+        return serde_json::json!({"type": "error", "message": "File transfer worker not available"});
+    };
+    match tokio::time::timeout(FILE_OP_TIMEOUT, rx).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) => serde_json::json!({"type": "error", "message": "File transfer worker stopped"}),
+        Err(_) => serde_json::json!({"type": "error", "message": "File transfer timed out"}),
+    }
+}
+
+const TERMINAL_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn dispatch_terminal_op(bridge: &WsBridge, op: TerminalOp) -> serde_json::Value {
+    if !bridge.is_connected() {
+        return serde_json::json!({"type": "error", "message": "No active session"});
+    }
+    let Some(rx) = bridge.request_terminal_op(op) else {
+        return serde_json::json!({"type": "error", "message": "Terminal worker not available"});
+    };
+    match tokio::time::timeout(TERMINAL_OP_TIMEOUT, rx).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) => serde_json::json!({"type": "error", "message": "Terminal worker stopped"}),
+        Err(_) => serde_json::json!({"type": "error", "message": "Terminal operation timed out"}),
     }
 }
 

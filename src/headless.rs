@@ -27,15 +27,30 @@ pub struct HeadlessSession {
     lc: Arc<RwLock<LoginConfigHandler>>,
     sender: mpsc::UnboundedSender<Data>,
     password: String,
+    os_username: String,
+    os_password: String,
     bridge: Arc<WsBridge>,
 }
 
 impl HeadlessSession {
     pub fn new(id: &str, password: &str, sender: mpsc::UnboundedSender<Data>, bridge: Arc<WsBridge>) -> Self {
+        Self::with_os_credentials(id, password, "", "", sender, bridge)
+    }
+
+    pub fn with_os_credentials(
+        id: &str,
+        password: &str,
+        os_username: &str,
+        os_password: &str,
+        sender: mpsc::UnboundedSender<Data>,
+        bridge: Arc<WsBridge>,
+    ) -> Self {
         let session = Self {
             id: id.to_owned(),
             sender,
             password: password.to_owned(),
+            os_username: os_username.to_owned(),
+            os_password: os_password.to_owned(),
             lc: Default::default(),
             bridge,
         };
@@ -67,7 +82,12 @@ impl Interface for HeadlessSession {
         match msgtype {
             "input-password" => {
                 self.sender
-                    .send(Data::Login((self.password.clone(), "".to_owned(), "".to_owned(), true)))
+                    .send(Data::Login((
+                        self.os_username.clone(),
+                        self.os_password.clone(),
+                        self.password.clone(),
+                        true,
+                    )))
                     .ok();
             }
             msg if msg.contains("error") => {
@@ -99,7 +119,9 @@ impl Interface for HeadlessSession {
         // Peer info is only sent after successful login
         self.bridge.set_login_error(None);
         self.bridge.set_state(crate::ws_bridge::ConnState::Connected);
-        self.bridge.update_screen_size(0, w, h);
+        for (idx, d) in pi.displays.iter().enumerate() {
+            self.bridge.update_screen_size(idx, d.width, d.height);
+        }
         self.bridge.set_peer_platform(platform);
         // Store full peer info as JSON
         let displays: Vec<serde_json::Value> = pi.displays.iter().map(|d| {

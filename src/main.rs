@@ -194,7 +194,7 @@ fn headless_main(id: &str, password: &str, key: String, token: String, ws_port: 
                                     msg2.set_key_event(ke2);
                                     handler.send(Data::Message(msg2));
                                 }
-                                Some(ws_bridge::WsCommand::Type { text }) => {
+                                Some(ws_bridge::WsCommand::Type { text, .. }) => {
                                     let mut ke = base::message_proto::KeyEvent::new();
                                     ke.set_seq(text);
                                     let mut msg = base::message_proto::Message::new();
