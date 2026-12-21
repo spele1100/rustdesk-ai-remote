@@ -6,12 +6,14 @@ use serde_json::{json, Value};
 
 use crate::lease::{Expiry, Lease};
 
-/// Connection state as exposed by the API. Same vocabulary as the client's `status` reply.
+/// Connection state as exposed by the API. Same vocabulary as the client's `status` reply,
+/// plus `Reconnecting` while the gateway is re-launching and verifying a dropped session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnState {
     Connecting,
     AwaitingAccept,
     Connected,
+    Reconnecting,
     Disconnected,
 }
 
@@ -21,6 +23,7 @@ impl ConnState {
             "connecting" => ConnState::Connecting,
             "awaiting_accept" => ConnState::AwaitingAccept,
             "connected" => ConnState::Connected,
+            "reconnecting" => ConnState::Reconnecting,
             "disconnected" => ConnState::Disconnected,
             _ => return None,
         })
@@ -31,6 +34,7 @@ impl ConnState {
             ConnState::Connecting => "connecting",
             ConnState::AwaitingAccept => "awaiting_accept",
             ConnState::Connected => "connected",
+            ConnState::Reconnecting => "reconnecting",
             ConnState::Disconnected => "disconnected",
         }
     }
@@ -49,6 +53,8 @@ pub struct SessionInfo {
     /// The device-store entry this session was started from (a name, never a password); `None`
     /// for sessions opened with `target_id` or adopted after a gateway restart.
     pub device: Option<String>,
+    /// Agent that created this session (`None` for admin / unconfigured ACL).
+    pub owner_agent: Option<String>,
     pub pid: Option<u32>,
     pub created_ms: u64,
     pub state: ConnState,
@@ -63,6 +69,16 @@ pub struct SessionInfo {
     pub last_action_ms: Option<u64>,
     pub expired: Option<Expiry>,
     pub lease: Lease,
+    /// Auto-reconnect configuration and verification telemetry.
+    pub auto_reconnect: bool,
+    pub max_reconnect_attempts: u32,
+    pub reconnect_count: u32,
+    pub reconnect_attempts: u32,
+    pub reconnected_ms: Option<u64>,
+    pub verified_ms: Option<u64>,
+    pub state_changed_on_reconnect: Option<bool>,
+    /// Summary of the session's QA recording, if started.
+    pub recording: Option<Value>,
 }
 
 impl SessionInfo {
@@ -75,6 +91,7 @@ impl SessionInfo {
             "server": self.server,
             "key": self.key,
             "device": self.device,
+            "owner_agent": self.owner_agent,
             "pid": self.pid,
             "created_at": crate::timeutil::rfc3339_ms(self.created_ms),
             "state": self.state.as_str(),
@@ -87,6 +104,13 @@ impl SessionInfo {
             "expired": self.expired.map(Expiry::as_str),
             "idle_expires_in_s": self.lease.idle_remaining_s(now),
             "hard_expires_in_s": self.lease.hard_remaining_s(now),
+            "auto_reconnect": self.auto_reconnect,
+            "reconnect_count": self.reconnect_count,
+            "reconnect_attempts": self.reconnect_attempts,
+            "reconnected_at": self.reconnected_ms.map(crate::timeutil::rfc3339_ms),
+            "verified_at": self.verified_ms.map(crate::timeutil::rfc3339_ms),
+            "state_changed_on_reconnect": self.state_changed_on_reconnect,
+            "recording": self.recording,
         })
     }
 }

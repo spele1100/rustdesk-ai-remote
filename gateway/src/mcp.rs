@@ -1,8 +1,5 @@
-//! MCP stdio mode (`rd-mcp --mcp`): the session manager's operations as MCP tools.
-//!
-//! Thin wrappers over `Manager`, called in-process: no loopback HTTP is involved. Everything the
-//! tools return is built from the session views, without the server key, so no password or key
-//! reaches the MCP client, the logs or an error text.
+//! MCP server (`rd-mcp --mcp` on stdio, and `rd-mcp --mcp-http` over Streamable HTTP):
+//! exposes the session manager as MCP tools with per-agent ACL enforcement.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,40 +9,38 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{CallToolResult, ContentBlock, ImageContent};
 use rmcp::schemars::{self, JsonSchema};
-use rmcp::service::serve_server;
+use rmcp::service::{serve_server, RequestContext, RoleServer};
 use rmcp::transport::stdio;
 use rmcp::{tool, tool_handler, tool_router};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::error::ApiError;
-use crate::http::{INPUT_TIMEOUT, SCREENSHOT_TIMEOUT, input_command, screenshot_command};
-use crate::manager::{CreateBody, Manager};
+use crate::http::{INPUT_TIMEOUT, SCREENSHOT_TIMEOUT};
+use crate::image_util::{CropRect, ImageFormatKind, ScreenshotOptions};
+use crate::manager::{CreateBody, FileTransferRequest, Manager, SystemActionRequest, TerminalRequest};
+use crate::policy::AgentIdentity;
 
-/// The client's reply when it has not decoded a frame yet.
 const NO_FRAME: &str = "No frame yet";
-/// Retries after the first failed attempt, with a pause before each.
 const NO_FRAME_RETRIES: u32 = 2;
 const NO_FRAME_PAUSE: Duration = Duration::from_secs(1);
-/// How often `connect` with `wait_s` looks at the session.
 const WAIT_POLL: Duration = Duration::from_millis(100);
-/// Upper bound on ending all sessions when the MCP client goes away.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct Gateway {
     manager: Arc<Manager>,
+    default_actor: AgentIdentity,
     tool_router: ToolRouter<Self>,
 }
 
 /// `connect` arguments. No `Debug` on purpose: it carries secrets.
 #[derive(Deserialize, JsonSchema)]
 struct ConnectArgs {
-    /// Name of a device in the gateway's device store (its target, server, key and encrypted
-    /// password are used). Mutually exclusive with `target_id` and `password`
+    /// Name of a device in the gateway's device store or RustDesk Pro address book. Mutually exclusive with `target_id` and `password`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device: Option<String>,
-    /// RustDesk ID of the target, without spaces (omit when `device` is given)
+    /// RustDesk ID without spaces, OR direct IP[:port] (omit when `device` is given)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_id: Option<String>,
     /// Remote password. Omit for consent mode
@@ -54,12 +49,33 @@ struct ConnectArgs {
     /// Server key; omit to use the gateway's default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<String>,
-    /// Rendezvous server `host` (= `host:21116`) or `host:port`; omit to use the device's server (empty there = RustDesk's public server) or the gateway's default
+    /// Rendezvous server `host` (= `host:21116`) or `host:port`; omit for device server / direct IP / default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server: Option<String>,
+    /// Optional OS account username for targets requiring OS-account login
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    os_username: Option<String>,
+    /// Optional OS account password
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    os_password: Option<String>,
+    /// Optional 2FA TOTP code
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totp: Option<String>,
     /// Wait up to this many seconds for the session to be `connected` (default: return at once)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wait_s: Option<u64>,
+    /// Enable automatic reconnection with state verification on unexpected disconnect
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_reconnect: Option<bool>,
+    /// Override maximum automatic reconnection attempts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_reconnect_attempts: Option<u32>,
+    /// Automatically start QA evidence recording for this session
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<bool>,
+    /// Periodic QA timelapse screenshot interval in ms while recording
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_interval_ms: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -69,36 +85,223 @@ struct SessionArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct CropArgs {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ScreenshotArgs {
     /// Session id returned by `connect`
     id: String,
-    /// Downscale to this width; omit for the original size
+    /// Downscale to fit this max width; omit for the original size
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_width: Option<u64>,
-    /// `jpeg` (default) or `png`
+    /// Downscale to fit this max height; omit for the original size
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_height: Option<u64>,
+    /// `jpeg` (default), `png`, or `webp`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     format: Option<String>,
+    /// JPEG compression quality 1..=100 (default 80 when re-encoding JPEG)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<u8>,
+    /// Optional region crop in remote screen coordinates before resizing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<CropArgs>,
+    /// Convert screenshot to grayscale to save tokens on text-heavy screens
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grayscale: Option<bool>,
+    /// Optional ETag frame generation: skip re-encoding and return `unchanged: true` if unchanged
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    if_changed_since: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct InputArgs {
     /// Session id returned by `connect`
     id: String,
-    /// One client command object, e.g. {"type":"click","x":10,"y":20}
-    command: Value,
+    /// One client command object, e.g. {"type":"click","x":10,"y":20} (optional when `commands` is set)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<Value>,
+    /// Batch of client commands to execute sequentially in one call (stops on first error)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commands: Option<Vec<Value>>,
+    /// Optional delay in ms between commands in a `commands` batch (default 0, max 5000)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delay_ms: Option<u64>,
+    /// Coordinate space for pointer commands: `native` (default), `screenshot`, or `normalized` (`0.0..=1.0`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coord_space: Option<String>,
+    /// Wait up to this many ms for the screen to settle (32x18 max-cell diff + blank hold) after input
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_settle_ms: Option<u64>,
+    /// Return a post-action screenshot in the same tool call (defaults to true when `wait_settle_ms` or `screenshot_after_ms` is set)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_screenshot: Option<bool>,
+    /// If set, `type` commands with char length >= threshold use clipboard+paste instead of key-by-key typing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paste_threshold: Option<usize>,
+    /// If set, sleep this many milliseconds after input and attach a fresh screenshot (compound click-and-screenshot)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screenshot_after_ms: Option<u64>,
+    /// Optional max_width for the post-input screenshot
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screenshot_max_width: Option<u64>,
+    /// Optional format (`jpeg`, `png`, `webp`) for the post-input screenshot
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screenshot_format: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ClipboardArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// `get` to read the remote clipboard, or `set` to write text/image to it
+    action: String,
+    /// Text to place on the remote clipboard (for `set`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    /// Base64 PNG image to place on the remote clipboard (for `set`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_base64: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FileTransferArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// One of `list`, `download`, `upload`, `mkdir`, `remove`
+    action: String,
+    /// Path on the remote machine
+    remote_path: String,
+    /// Base64-encoded file bytes (required when `action` is `upload`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_base64: Option<String>,
+    /// Include hidden entries when `action` is `list`
+    #[serde(default)]
+    include_hidden: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RecordingArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// One of `start`, `stop`, `status`
+    action: String,
+    /// Optional periodic timelapse screenshot interval in ms (for `start`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interval_ms: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SwitchDisplayArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// 0-based display index from `session_status.status.displays`
+    display: i32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TerminalArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// One of `exec`, `open`, `write`, `read`, `close`
+    action: String,
+    /// Shell command to execute (for `exec`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    /// Raw text/keystrokes to write to PTY (for `write`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+    /// PTY rows (for `open`, default 24)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rows: Option<i32>,
+    /// PTY columns (for `open`, default 80)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cols: Option<i32>,
+    /// Timeout in ms (for `exec` or `read`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SystemActionArgs {
+    /// Session id (required for `lock_screen`, `ctrl_alt_del`, `restart`; omit for `wol`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    /// One of `lock_screen`, `ctrl_alt_del`, `restart`, `wol`
+    action: String,
+    /// MAC address for Wake-on-LAN (`AA:BB:CC:DD:EE:FF`, required when `action` is `wol`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac: Option<String>,
+    /// Optional UDP broadcast address for WOL (default `255.255.255.255:9`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    broadcast: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WaitScreenChangeArgs {
+    /// Session id returned by `connect`
+    id: String,
+    /// Maximum seconds to wait for a visual change (default 10, max 120)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_s: Option<u64>,
+    /// Polling interval in ms (default 300)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poll_ms: Option<u64>,
+    /// Minimum mean pixel difference percentage to count as changed (default 0.5)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_diff_percent: Option<f64>,
+    /// Wait mode: `change` (default) or `settle` (wait until 32x18 screen signature stops changing)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    /// Optional 32x18 max per-cell luminance delta threshold (0..=255) for small-popup change/settle detection
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_cell_threshold: Option<u8>,
+    /// Optional max_width for returned screenshot
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_width: Option<u64>,
+    /// Optional format (`jpeg`, `png`, `webp`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
+    /// Optional JPEG quality 1..=100
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<u8>,
 }
 
 impl Gateway {
     pub fn new(manager: Arc<Manager>) -> Self {
-        Gateway { manager, tool_router: Self::tool_router() }
+        Self::with_actor(manager, AgentIdentity::Admin)
     }
 
-    /// Serve MCP on stdin/stdout until the client disconnects, then end every session.
+    pub fn with_actor(manager: Arc<Manager>, default_actor: AgentIdentity) -> Self {
+        Gateway {
+            manager,
+            default_actor,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    fn actor(&self, ctx: &RequestContext<RoleServer>) -> AgentIdentity {
+        ctx.extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<AgentIdentity>())
+            .cloned()
+            .unwrap_or_else(|| self.default_actor.clone())
+    }
+
     pub async fn run(self) -> Result<(), String> {
         let manager = self.manager.clone();
         let service = serve_server(self, stdio()).await.map_err(|e| format!("MCP server: {e}"))?;
         let reason = service.waiting().await.map_err(|e| format!("MCP server task: {e}"))?;
         tracing::info!(?reason, "MCP client went away: ending all sessions");
-        // Best effort: the supervisors were told to terminate; past the bound the process exits anyway.
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, manager.close_all("MCP client disconnected")).await.is_err() {
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, manager.close_all("MCP client disconnected"))
+            .await
+            .is_err()
+        {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
         Ok(())
@@ -107,59 +310,147 @@ impl Gateway {
 
 #[tool_router]
 impl Gateway {
-    /// Start a session to a remote target.
-    #[tool(description = "Start a session to a remote target")]
-    async fn connect(&self, Parameters(a): Parameters<ConnectArgs>) -> CallToolResult {
-        outcome(self.do_connect(a).await.map(ok))
+    #[tool(description = "Start a session to a remote target (by named device, RustDesk ID, or direct IP[:port])")]
+    async fn connect(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ConnectArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_connect(a, &actor).await.map(ok))
     }
 
-    /// List every session.
-    #[tool(description = "List every session with its state, lease and disconnect reason")]
-    async fn list_sessions(&self) -> CallToolResult {
-        let mut v = self.manager.list(Instant::now()).await;
+    #[tool(description = "List every session with its state, lease, reconnect and recording status")]
+    async fn list_sessions(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        let mut v = self.manager.list_for(&actor, Instant::now()).await;
         public(&mut v);
         ok(v)
     }
 
-    /// One session's view.
-    #[tool(description = "One session's view: state, screen, last action and reasons")]
-    async fn session_status(&self, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
-        outcome(self.do_status(&a.id).await.map(ok))
+    #[tool(description = "One session's view: state, screen, displays, last action, reconnect verification and reasons")]
+    async fn session_status(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_status(&a.id, &actor).await.map(ok))
     }
 
-    /// Capture the current screen of a session.
-    #[tool(description = "Capture the current screen of a session as an image. The session must be connected")]
-    async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
-        outcome(self.do_screenshot(a).await)
+    #[tool(description = "Capture the current screen as an image with optional resizing, cropping, grayscale, and format/quality compression")]
+    async fn screenshot(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_screenshot(a, &actor).await)
     }
 
-    /// Send one input command to a session.
-    #[tool(description = "Send one input command to a session and return the client's reply. The session must be connected")]
-    async fn input(&self, Parameters(a): Parameters<InputArgs>) -> CallToolResult {
-        outcome(self.do_input(a).await.map(ok))
+    #[tool(description = "Send one input command to a session (optionally capturing a follow-up screenshot via screenshot_after_ms)")]
+    async fn input(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<InputArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_input(a, &actor).await)
     }
 
-    /// Close one session.
-    #[tool(description = "Close one session: release all keys and buttons, then end it")]
-    async fn close_session(&self, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
-        outcome(self.do_close(&a.id).await.map(ok))
+    #[tool(description = "Close one session: release all keys and buttons, finalize any recording, then end it")]
+    async fn close_session(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_close(&a.id, &actor).await.map(ok))
     }
 
-    /// Close every session.
     #[tool(description = "Close every session at once")]
-    async fn kill_all(&self) -> CallToolResult {
-        let killed = self.manager.close_all("closed by kill_all").await;
-        tracing::info!(killed, "kill_all: all sessions closed");
+    async fn kill_all(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        let killed = self.manager.close_all_for(&actor, "closed by kill_all").await;
+        tracing::info!(killed, agent = ?actor.agent_name(), "kill_all: sessions closed");
         ok(json!({ "killed": killed }))
+    }
+
+    #[tool(description = "Reconnect a session with a fresh client process and verify target identity and screen state")]
+    async fn reconnect(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SessionArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_reconnect(&a.id, &actor).await.map(ok))
+    }
+
+    #[tool(description = "Read (`get`) or write (`set`) text or PNG images on the remote machine's clipboard")]
+    async fn clipboard(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<ClipboardArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_clipboard(a, &actor).await.map(ok))
+    }
+
+    #[tool(description = "Transfer or manage files on the remote machine (`list`, `download`, `upload`, `mkdir`, `remove`)")]
+    async fn file_transfer(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<FileTransferArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_file_transfer(a, &actor).await.map(ok))
+    }
+
+    #[tool(description = "Start, stop, or inspect QA evidence recording (audit log, screenshots, optional timelapse, HTML report)")]
+    async fn recording(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<RecordingArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_recording(a, &actor).await.map(ok))
+    }
+
+    #[tool(description = "List named devices from the device store and RustDesk Pro address book permitted for this caller")]
+    async fn list_devices(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.manager.list_devices_for(&actor).await.map(ok))
+    }
+
+    #[tool(description = "Switch the active remote monitor (0-based display index) on multi-monitor peers")]
+    async fn switch_display(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SwitchDisplayArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(
+            self.manager
+                .switch_display_for(&a.id, a.display, &actor, Instant::now())
+                .await
+                .map(ok),
+        )
+    }
+
+    #[tool(description = "Run shell commands or control an interactive PTY over RustDesk native terminal (`exec`, `open`, `write`, `read`, `close`)")]
+    async fn terminal(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<TerminalArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        let req = TerminalRequest {
+            action: a.action,
+            command: a.command,
+            data: a.data,
+            rows: a.rows,
+            cols: a.cols,
+            timeout_ms: a.timeout_ms,
+        };
+        outcome(self.manager.terminal_for(&a.id, req, &actor, Instant::now()).await.map(ok))
+    }
+
+    #[tool(description = "Execute a remote system/power action (`lock_screen`, `ctrl_alt_del`, `restart`, or Wake-on-LAN `wol`)")]
+    async fn system_action(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<SystemActionArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        let req = SystemActionRequest {
+            action: a.action,
+            mac: a.mac,
+            broadcast: a.broadcast,
+        };
+        outcome(
+            self.manager
+                .system_action_for(a.id.as_deref(), req, &actor, Instant::now())
+                .await
+                .map(ok),
+        )
+    }
+
+    #[tool(description = "Wait until the remote screen visually changes past min_diff_percent or timeout_s elapses, returning the new screenshot")]
+    async fn wait_for_screen_change(&self, ctx: RequestContext<RoleServer>, Parameters(a): Parameters<WaitScreenChangeArgs>) -> CallToolResult {
+        let actor = self.actor(&ctx);
+        outcome(self.do_wait_screen_change(a, &actor).await)
     }
 }
 
 impl Gateway {
-    /// `connect`: create the session, then (with `wait_s`) poll its status until it is no longer
-    /// `connecting` / `awaiting_accept` or the wait runs out. Polling does not renew the lease.
-    async fn do_connect(&self, a: ConnectArgs) -> Result<Value, ApiError> {
-        let body = CreateBody { target_id: a.target_id, password: a.password, key: a.key, server: a.server, device: a.device };
-        let mut view = self.manager.create(body, Instant::now()).await?;
+    async fn do_connect(&self, a: ConnectArgs, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let body = CreateBody {
+            target_id: a.target_id,
+            password: a.password,
+            key: a.key,
+            server: a.server,
+            device: a.device,
+            os_username: a.os_username,
+            os_password: a.os_password,
+            totp: a.totp,
+            auto_reconnect: a.auto_reconnect,
+            max_reconnect_attempts: a.max_reconnect_attempts,
+            record: a.record,
+            record_interval_ms: a.record_interval_ms,
+        };
+        let mut view = self.manager.create_for(body, actor, Instant::now()).await?;
         let id = view["id"].as_str().unwrap_or_default().to_string();
         if let Some(s) = a.wait_s {
             let deadline = Instant::now() + Duration::from_secs(s);
@@ -168,82 +459,250 @@ impl Gateway {
                     break;
                 }
                 tokio::time::sleep(WAIT_POLL).await;
-                view = self.manager.status(&id, Instant::now()).await?;
+                view = self.manager.status_for(&id, actor, Instant::now()).await?;
             }
         }
         Ok(json!({ "id": id, "state": view["state"] }))
-}
-
-async fn do_status(&self, id: &str) -> Result<Value, ApiError> {
-    let mut view = self.manager.status(id, Instant::now()).await?;
-    public(&mut view);
-    Ok(view)
-}
-
-async fn do_close(&self, id: &str) -> Result<Value, ApiError> {
-    let mut view = self.manager.close(id, Instant::now(), "closed by close_session").await?;
-    public(&mut view);
-    Ok(view)
-}
-
-/// `screenshot`: one command, repeated only while the client answers "No frame yet".
-async fn do_screenshot(&self, a: ScreenshotArgs) -> Result<CallToolResult, ApiError> {
-    let mut body = json!({});
-    if let Some(w) = a.max_width {
-        body["max_width"] = json!(w);
     }
-    if let Some(f) = a.format {
-        body["format"] = json!(f);
+
+    async fn do_status(&self, id: &str, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let mut view = self.manager.status_for(id, actor, Instant::now()).await?;
+        public(&mut view);
+        Ok(view)
     }
-    let cmd = screenshot_command(&body)?;
-    let mut reply = None;
-    for attempt in 0..=NO_FRAME_RETRIES {
-        let r = self.manager.forward(&a.id, cmd.clone(), SCREENSHOT_TIMEOUT, None, Instant::now()).await?;
-        if r.get("type").and_then(Value::as_str) != Some("error") {
-            reply = Some(r);
-            break;
+
+    async fn do_close(&self, id: &str, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let mut view = self
+            .manager
+            .close_for(id, actor, Instant::now(), "closed by close_session")
+            .await?;
+        public(&mut view);
+        Ok(view)
+    }
+
+    async fn do_reconnect(&self, id: &str, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let mut view = self.manager.reconnect_for(id, actor, Instant::now()).await?;
+        public(&mut view);
+        Ok(view)
+    }
+
+    async fn do_screenshot(&self, a: ScreenshotArgs, actor: &AgentIdentity) -> Result<CallToolResult, ApiError> {
+        let format = match a.format.as_deref() {
+            Some(f) => Some(
+                ImageFormatKind::parse(f)
+                    .ok_or_else(|| ApiError::bad_request("format must be jpeg, png, or webp"))?,
+            ),
+            None => None,
+        };
+        if let Some(q) = a.quality {
+            if !(1..=100).contains(&q) {
+                return Err(ApiError::bad_request("quality must be an integer between 1 and 100"));
+            }
         }
-        let message = r["message"].as_str().unwrap_or("client error").to_string();
-        if !message.contains(NO_FRAME) || attempt == NO_FRAME_RETRIES {
-            return Err(ApiError::upstream(format!("screenshot failed: {message}")));
+        let crop = match a.crop {
+            Some(c) => {
+                if c.width == 0 || c.height == 0 {
+                    return Err(ApiError::bad_request("crop width and height must be > 0"));
+                }
+                Some(CropRect { x: c.x, y: c.y, width: c.width, height: c.height })
+            }
+            None => None,
+        };
+        let opts = ScreenshotOptions {
+            max_width: a.max_width.map(|w| w.min(u32::MAX as u64) as u32),
+            max_height: a.max_height.map(|h| h.min(u32::MAX as u64) as u32),
+            format,
+            quality: a.quality,
+            crop,
+            grayscale: a.grayscale.unwrap_or(false),
+            if_changed_since: a.if_changed_since,
+        };
+        let mut reply = None;
+        for attempt in 0..=NO_FRAME_RETRIES {
+            let r = self
+                .manager
+                .screenshot_for(&a.id, opts.clone(), SCREENSHOT_TIMEOUT, actor, Instant::now())
+                .await?;
+            if r.get("type").and_then(Value::as_str) != Some("error") {
+                reply = Some(r);
+                break;
+            }
+            let message = r["message"].as_str().unwrap_or("client error").to_string();
+            if !message.contains(NO_FRAME) || attempt == NO_FRAME_RETRIES {
+                return Err(ApiError::upstream(format!("screenshot failed: {message}")));
+            }
+            tokio::time::sleep(NO_FRAME_PAUSE).await;
         }
-        tokio::time::sleep(NO_FRAME_PAUSE).await;
+        let r = reply.ok_or_else(|| ApiError::internal("screenshot failed: no reply"))?;
+        screenshot_reply_to_tool_result(&r)
     }
-    let r = reply.ok_or_else(|| ApiError::internal("screenshot failed: no reply"))?;
+
+    async fn do_input(&self, a: InputArgs, actor: &AgentIdentity) -> Result<CallToolResult, ApiError> {
+        let commands = match (a.commands, a.command) {
+            (Some(cmds), _) => cmds,
+            (None, Some(cmd)) => vec![cmd],
+            (None, None) => return Err(ApiError::bad_request("either command or commands is required")),
+        };
+        let coord_space = match a.coord_space.as_deref() {
+            Some(s) => crate::agent_helpers::CoordSpace::parse(s)?,
+            None => crate::agent_helpers::CoordSpace::Native,
+        };
+        let format = match a.screenshot_format.as_deref() {
+            Some(f) => Some(
+                ImageFormatKind::parse(f)
+                    .ok_or_else(|| ApiError::bad_request("screenshot_format must be jpeg, png, or webp"))?,
+            ),
+            None => None,
+        };
+        let return_screenshot = a
+            .return_screenshot
+            .unwrap_or(a.wait_settle_ms.is_some() || a.screenshot_after_ms.is_some());
+        let req = crate::agent_helpers::EnhancedInputRequest {
+            commands,
+            delay_ms: a.delay_ms.unwrap_or(0),
+            coord_space,
+            wait_settle_ms: a.wait_settle_ms,
+            screenshot_after_ms: a.screenshot_after_ms,
+            return_screenshot,
+            screenshot_opts: ScreenshotOptions {
+                max_width: a.screenshot_max_width.map(|w| w.min(u32::MAX as u64) as u32),
+                format,
+                ..Default::default()
+            },
+            paste_threshold: a.paste_threshold,
+        };
+        let mut value = self
+            .manager
+            .input_enhanced_for(&a.id, req, INPUT_TIMEOUT, actor, Instant::now())
+            .await?;
+        if let Some(shot) = value.as_object_mut().and_then(|o| o.remove("screenshot")) {
+            let (img_block, meta_text) = screenshot_blocks(&shot)?;
+            let mut res = CallToolResult::success(vec![
+                ContentBlock::text(format!("{} {meta_text}", value)),
+                img_block,
+            ]);
+            res.structured_content = Some(value);
+            return Ok(res);
+        }
+        Ok(ok(value))
+    }
+
+    async fn do_wait_screen_change(
+        &self,
+        a: WaitScreenChangeArgs,
+        actor: &AgentIdentity,
+    ) -> Result<CallToolResult, ApiError> {
+        let format = match a.format.as_deref() {
+            Some(f) => Some(
+                ImageFormatKind::parse(f)
+                    .ok_or_else(|| ApiError::bad_request("format must be jpeg, png, or webp"))?,
+            ),
+            None => None,
+        };
+        let opts = ScreenshotOptions {
+            max_width: a.max_width.map(|w| w.min(u32::MAX as u64) as u32),
+            format,
+            quality: a.quality,
+            ..Default::default()
+        };
+        let res = self
+            .manager
+            .wait_for_screen_change_for(
+                &a.id,
+                a.timeout_s.unwrap_or(10),
+                a.poll_ms.unwrap_or(300),
+                a.min_diff_percent.unwrap_or(0.5),
+                a.mode.as_deref(),
+                a.max_cell_threshold,
+                opts,
+                actor,
+                Instant::now(),
+            )
+            .await?;
+        let shot = &res["screenshot"];
+        let (img_block, _) = screenshot_blocks(shot)?;
+        let summary = json!({
+            "changed": res["changed"],
+            "settled": res.get("settled").cloned().unwrap_or(Value::Null),
+            "elapsed_ms": res["elapsed_ms"],
+            "diff_percent": res.get("diff_percent").cloned().unwrap_or(Value::Null),
+            "max_cell_diff": res.get("max_cell_diff").cloned().unwrap_or(Value::Null),
+            "width": shot["width"],
+            "height": shot["height"],
+        });
+        let mut tool_res = CallToolResult::success(vec![img_block, ContentBlock::text(summary.to_string())]);
+        tool_res.structured_content = Some(summary);
+        Ok(tool_res)
+    }
+
+    async fn do_clipboard(&self, a: ClipboardArgs, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        match a.action.as_str() {
+            "get" => self.manager.clipboard_get_for(&a.id, actor, Instant::now()).await,
+            "set" => {
+                self.manager
+                    .clipboard_set_for(&a.id, a.text.as_deref(), a.image_base64.as_deref(), actor, Instant::now())
+                    .await
+            }
+            other => Err(ApiError::bad_request(format!(
+                "unknown clipboard action \"{other}\"; allowed: get, set"
+            ))),
+        }
+    }
+
+    async fn do_file_transfer(&self, a: FileTransferArgs, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let req = FileTransferRequest {
+            action: a.action,
+            remote_path: a.remote_path,
+            content_base64: a.content_base64,
+            include_hidden: a.include_hidden,
+        };
+        self.manager.file_transfer_for(&a.id, req, actor, Instant::now()).await
+    }
+
+    async fn do_recording(&self, a: RecordingArgs, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        match a.action.as_str() {
+            "start" => self.manager.start_recording_for(&a.id, a.interval_ms, actor).await,
+            "stop" => self.manager.stop_recording_for(&a.id, actor, "stopped by MCP recording tool").await,
+            "status" => self.manager.recording_status_for(&a.id, actor).await,
+            other => Err(ApiError::bad_request(format!(
+                "unknown recording action \"{other}\"; allowed: start, stop, status"
+            ))),
+        }
+    }
+}
+
+fn screenshot_blocks(r: &Value) -> Result<(ContentBlock, String), ApiError> {
     let data = r["data"]
         .as_str()
         .filter(|d| !d.is_empty())
         .ok_or_else(|| ApiError::internal("screenshot failed: the client sent no image data"))?;
     let mime = match r["format"].as_str() {
         Some("png") => "image/png",
+        Some("webp") => "image/webp",
         Some("jpeg") | None => "image/jpeg",
         Some(other) => return Err(ApiError::upstream(format!("screenshot failed: unsupported format {other}"))),
     };
-    let text = format!("width={} height={} age_ms={}", r["width"], r["height"], r["age_ms"]);
-    Ok(CallToolResult::success(vec![
-        ContentBlock::Image(ImageContent::new(data, mime)),
-        ContentBlock::text(text),
-    ]))
+    let mut text = format!("width={} height={} age_ms={}", r["width"], r["height"], r["age_ms"]);
+    if let Some(bytes) = r.get("bytes").and_then(Value::as_u64) {
+        text.push_str(&format!(" bytes={bytes}"));
+    }
+    Ok((ContentBlock::Image(ImageContent::new(data, mime)), text))
 }
 
-async fn do_input(&self, a: InputArgs) -> Result<Value, ApiError> {
-    let (cmd, kind) = input_command(&a.command)?;
-    let value = self.manager.forward(&a.id, cmd, INPUT_TIMEOUT, Some(&kind), Instant::now()).await?;
-    // Never log the command itself: typed text may be a password typed on the remote machine.
-    tracing::debug!(session = %a.id, action = %kind, "input forwarded");
-    Ok(value)
-}
+fn screenshot_reply_to_tool_result(r: &Value) -> Result<CallToolResult, ApiError> {
+    if r.get("unchanged").and_then(Value::as_bool) == Some(true) {
+        return Ok(ok(r.clone()));
+    }
+    let (img, text) = screenshot_blocks(r)?;
+    Ok(CallToolResult::success(vec![img, ContentBlock::text(text)]))
 }
 
-/// A JSON value as a tool result: a text block plus `structuredContent`.
 fn ok(v: Value) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(v.to_string())]);
     result.structured_content = Some(v);
     result
 }
 
-/// A tool body's outcome as a tool result. Every failure is a tool result with `isError: true`
-/// (the MCP way to report a failed call), never a protocol-level error.
 fn outcome(r: Result<CallToolResult, ApiError>) -> CallToolResult {
     match r {
         Ok(v) => v,
@@ -255,16 +714,18 @@ fn outcome(r: Result<CallToolResult, ApiError>) -> CallToolResult {
     }
 }
 
-/// An `ApiError` as one line of text: the reason and, when there is one, the session's state.
-/// The body never contains secrets, so neither does the text.
 fn error_text(e: ApiError) -> String {
-    let mut text = e.body.get("error").and_then(Value::as_str).unwrap_or("request failed").to_string();
+    let mut text = e
+        .body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("request failed")
+        .to_string();
     if let Some(o) = e.body.as_object() {
         for (k, v) in o {
             if k == "error" || v.is_null() {
                 continue;
             }
-            // Strings are printed as they are (`state=connecting`), everything else as JSON.
             match v.as_str() {
                 Some(s) => text.push_str(&format!("; {k}={s}")),
                 None => text.push_str(&format!("; {k}={v}")),
@@ -274,8 +735,6 @@ fn error_text(e: ApiError) -> String {
     text
 }
 
-/// A session view (or a list of them) without any server key: the gateway's `key` field and a
-/// `key` the client echoes in its `status` are both dropped.
 fn public(v: &mut Value) {
     match v {
         Value::Object(o) => {
@@ -289,7 +748,11 @@ fn public(v: &mut Value) {
     }
 }
 
-#[tool_handler(router = self.tool_router, name = "rd-mcp", instructions = "Each `connect` call starts one remote-desktop session. Poll it with `session_status` until `state` is `connected`, then use `screenshot` and `input`. Close it with `close_session`.")]
+#[tool_handler(
+    router = self.tool_router,
+    name = "rd-mcp",
+    instructions = "Each `connect` call starts one remote-desktop session (use `list_devices` to discover permitted named devices). Poll with `session_status` (or pass `wait_s`) until `state` is `connected`, then use `screenshot`, `input` (supports `screenshot_after_ms`), `wait_for_screen_change`, `switch_display`, `clipboard`, `file_transfer`, `terminal`, `system_action`, `recording`, and `reconnect`. Close with `close_session`."
+)]
 impl ServerHandler for Gateway {}
 
 #[cfg(test)]
