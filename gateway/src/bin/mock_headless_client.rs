@@ -203,10 +203,20 @@ async fn watch_state_file(shared: Arc<Shared>) {
     }
 }
 
-/// Parent pid from /proc (Linux only; the mock is a test helper).
+/// Parent pid (`/proc/self/status` on Linux, `getppid(2)` on macOS/other Unix).
+#[cfg(target_os = "linux")]
 fn ppid() -> Option<u32> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     status.lines().find_map(|l| l.strip_prefix("PPid:").and_then(|v| v.trim().parse().ok()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ppid() -> Option<u32> {
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
+    let p = unsafe { getppid() };
+    (p > 0).then_some(p as u32)
 }
 
 fn log(path: &str, line: &str) {

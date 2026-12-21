@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -193,7 +192,7 @@ impl Drop for Mcp {
 }
 
 fn pid_exists(pid: u64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    common::Harness::pid_exists(pid as u32)
 }
 
 async fn wait_pid_gone(pid: u64) {
@@ -375,7 +374,7 @@ async fn nav_is_forwarded_and_its_reply_returned_as_is() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_rejected_when_not_connected() {
-    let mut m = Mcp::start(4, &[], &[]).await;
+    let mut m = Mcp::start(14, &[], &[]).await;
     // Still connecting.
     let id = m.connect_no_wait("200000004").await;
     let r = m.call("input", Some(json!({"id": &id, "command": {"type": "click", "x": 1, "y": 1}}))).await;
@@ -547,9 +546,7 @@ async fn connect_by_device_with_an_empty_server() {
     let refs: Vec<&str> = flags.iter().map(String::as_str).collect();
     // `start` passes a --default-server: it must not be used for the device.
     let mut m = Mcp::start(52, &refs, &[("MOCK_EXPECTED_STDIN_FILE", db.parent().unwrap().join("stdin.expected").to_str().unwrap())]).await;
-    let argv_of = |pid: u64| -> Vec<String> {
-        std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap().split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect()
-    };
+    let argv_of = |pid: u64| -> Vec<String> { common::Harness::argv_of(pid as u32) };
     let r = m.call("connect", Some(json!({"device": "public-pc", "wait_s": 1}))).await;
     let sc = &r["structuredContent"];
     let id = sc["id"].as_str().unwrap().to_string();

@@ -785,7 +785,7 @@ impl AdoptedPid {
 }
 
 /// Start time of a process from `/proc`, or `None` when it is gone (a zombie counts as gone).
-/// Linux only, like the mock.
+#[cfg(target_os = "linux")]
 fn proc_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
@@ -798,9 +798,30 @@ fn proc_start_time(pid: u32) -> Option<u64> {
     (state != "Z").then_some(start)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "state=,lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.trim();
+    if line.is_empty() || line.starts_with('Z') {
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    line.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// Pid of the process listening on `127.0.0.1:port` (IPv4 loopback), found through the socket
 /// inode in `/proc/net/tcp` and the processes' open file descriptors. `None` when it cannot be
 /// determined (no listener, processes of other users, no `/proc`).
+#[cfg(target_os = "linux")]
 fn listener_pid(port: u16) -> Option<u32> {
     let local = format!("0100007F:{port:04X}");
     let tcp = std::fs::read_to_string("/proc/net/tcp").ok()?;
@@ -824,6 +845,20 @@ fn listener_pid(port: u16) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listener_pid(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP@127.0.0.1:{port}"), "-sTCP:LISTEN", "-t"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().parse::<u32>().ok())
 }
 
 /// Owns the client process and the client WebSocket for one session, until it is terminated or
