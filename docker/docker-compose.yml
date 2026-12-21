@@ -1,0 +1,44 @@
+services:
+  rd-mcp:
+    image: ghcr.io/spele1100/rustdesk-ai-remote:latest
+    build:
+      context: ..
+      dockerfile: Containerfile
+    container_name: rd-mcp
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      # Required master admin token (or define per-agent tokens via [[agents]] in rd-mcp.toml)
+      RDAI_TOKEN: "${RDAI_TOKEN:?Set RDAI_TOKEN in your environment or .env file}"
+      RUST_LOG: "${RUST_LOG:-info}"
+      # Optional per-agent bearer tokens referenced by `token_env` in rd-mcp.toml:
+      # QA_BOT_TOKEN: "${QA_BOT_TOKEN:-}"
+      # OBSERVER_TOKEN: "${OBSERVER_TOKEN:-}"
+    volumes:
+      - rd_mcp_devices:/data/devices
+      - rd_mcp_recordings:/data/recordings
+      # Uncomment to load a custom rd-mcp.toml (copy docker/rd-mcp.example.toml):
+      # - ./rd-mcp.toml:/etc/rd-mcp/rd-mcp.toml:ro
+    command:
+      - "--http"
+      - "--listen"
+      - "0.0.0.0:8090"
+      - "--devices-db"
+      - "/data/devices/devices.db"
+      - "--devices-key"
+      - "/data/devices/devices.key"
+      # Uncomment when mounting rd-mcp.toml above:
+      # - "--config"
+      # - "/etc/rd-mcp/rd-mcp.toml"
+    healthcheck:
+      test: ["CMD", "sh", "-c", "curl -fsS http://127.0.0.1:8090/healthz || curl -fsSk https://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  rd_mcp_devices:
+  rd_mcp_recordings:

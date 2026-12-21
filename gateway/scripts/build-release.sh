@@ -13,7 +13,12 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 crate=$(cd "$here/.." && pwd)
 name=rd-mcp
-target=x86_64-unknown-linux-gnu
+arch=$(uname -m)
+case "$arch" in
+    x86_64|amd64) target=x86_64-unknown-linux-gnu ;;
+    aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
+    *) target="${arch}-unknown-linux-gnu" ;;
+esac
 
 client=${HEADLESS_CLIENT:-}
 out="$crate/dist"

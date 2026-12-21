@@ -1,0 +1,17 @@
+# Example rd-mcp.toml configuration for Docker, Apple Containers, or VPS deployments.
+# Bearer tokens never belong in this file; provide RDAI_TOKEN via the environment.
+
+bind = "0.0.0.0:8090"
+
+idle_lease_s = 600
+hard_cap_s = 3600
+ws_port_range = "18080-18179"
+
+devices_db = "/data/devices/devices.db"
+devices_key = "/data/devices/devices.key"
+
+[server]
+# Self-hosted RustDesk rendezvous server (`host` defaults to port 21116).
+# Omit or leave devices' server empty to use RustDesk's public server.
+host = "hbbs.example.com:21116"
+key = ""

@@ -1,0 +1,8 @@
+.git
+.github
+target
+gateway/target
+dist
+*.tar.gz
+*.log
+.DS_Store

@@ -1,0 +1,245 @@
+name: rd-mcp CI & Multi-Arch Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_container:
+        description: "Build and push multi-arch OCI image to GHCR"
+        required: false
+        default: "false"
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  gateway-test:
+    name: Gateway tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gateway
+      - name: Verify release tag matches gateway/Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          CARGO_VER=$(awk -F '"' '/^version[[:space:]]*=/{print $2; exit}' gateway/Cargo.toml)
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "$CARGO_VER" != "$TAG_VER" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match gateway/Cargo.toml version ${CARGO_VER}"
+            exit 1
+          fi
+
+      - name: Run gateway test suite
+        working-directory: gateway
+        env:
+          RDMCP_UPDATE_REPO: ${{ github.repository }}
+        run: cargo test --locked
+
+  build-linux:
+    name: Build Linux binaries (${{ matrix.arch }})
+    needs: gateway-test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_container == 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: headless-${{ matrix.arch }}
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake git nasm yasm ninja-build pkg-config \
+            libgtk-3-dev libxcb-randr0-dev libxdo-dev libxfixes-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libasound2-dev libpulse-dev \
+            libssl-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libva-dev libvdpau-dev libunwind-dev \
+            unzip zip curl
+      - name: Cache vcpkg
+        id: cache-vcpkg
+        uses: actions/cache@v6
+        with:
+          path: /tmp/vcpkg
+          key: vcpkg-classic-${{ matrix.arch }}-2024.08.23
+      - name: Bootstrap vcpkg & codecs
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        run: |
+          git clone --branch 2024.08.23 --depth=1 https://github.com/microsoft/vcpkg /tmp/vcpkg
+          cd /tmp/vcpkg
+          VCPKG_FORCE_SYSTEM_BINARIES=1 ./bootstrap-vcpkg.sh -disableMetrics
+          VCPKG_FORCE_SYSTEM_BINARIES=1 ./vcpkg --disable-metrics install libvpx libyuv opus aom
+      - name: Build headless-client
+        env:
+          VCPKG_ROOT: /tmp/vcpkg
+          VCPKG_FORCE_SYSTEM_BINARIES: "1"
+        run: cargo build --release --bin headless-client --features headless
+      - name: Build rd-mcp gateway & release tarball
+        env:
+          RDMCP_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cd gateway
+          ./scripts/build-release.sh --client ../target/release/headless-client --out ../dist
+      - name: Smoke-test Linux tarball and install.sh
+        run: |
+          tarball=$(ls dist/rd-mcp-*-linux-*.tar.gz | head -n 1)
+          tmp=$(mktemp -d)
+          tar -xzf "$tarball" -C "$tmp"
+          "$tmp/install.sh" --prefix "$tmp/installed"
+          "$tmp/installed/rd-mcp" --version
+          rm -rf "$tmp"
+      - name: Stage prebuilt binaries for OCI image
+        run: |
+          mkdir -p dist/bin-${{ matrix.arch }}
+          cp gateway/target/release/rd-mcp gateway/target/release/rd-mcp-devices target/release/headless-client dist/bin-${{ matrix.arch }}/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-linux-${{ matrix.arch }}
+          path: |
+            dist/bin-${{ matrix.arch }}/*
+            dist/rd-mcp-*.tar.gz
+
+  build-macos:
+    name: Build macOS gateway binaries (${{ matrix.target }})
+    needs: gateway-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gateway
+      - name: Build rd-mcp & rd-mcp-devices for ${{ matrix.target }}
+        working-directory: gateway
+        env:
+          RDMCP_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --bin rd-mcp --bin rd-mcp-devices
+          version=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
+          stage=$(mktemp -d)
+          cp "target/${{ matrix.target }}/release/rd-mcp" "$stage/rd-mcp"
+          cp "target/${{ matrix.target }}/release/rd-mcp-devices" "$stage/rd-mcp-devices"
+          cp scripts/install.sh "$stage/install.sh"
+          cp README.md "$stage/README.md"
+          cp ../LICENSE "$stage/LICENSE"
+          chmod 755 "$stage/rd-mcp" "$stage/rd-mcp-devices" "$stage/install.sh"
+          (cd "$stage" && shasum -a 256 rd-mcp rd-mcp-devices README.md LICENSE > SHA256SUMS)
+          mkdir -p ../dist
+          tar -C "$stage" -czf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" rd-mcp rd-mcp-devices install.sh README.md LICENSE SHA256SUMS
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            smoke=$(mktemp -d)
+            tar -xzf "../dist/rd-mcp-${version}-${{ matrix.target }}.tar.gz" -C "$smoke"
+            "$smoke/install.sh" --prefix "$smoke/installed"
+            "$smoke/installed/rd-mcp" --version
+            rm -rf "$smoke"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-macos-${{ matrix.target }}
+          path: dist/rd-mcp-*.tar.gz
+
+  publish-container:
+    name: Publish multi-arch OCI image (Docker & Apple Containers)
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-linux-*
+          path: artifacts
+      - name: Prepare per-arch binary staging directories
+        run: |
+          mkdir -p dist/linux-amd64 dist/linux-arm64
+          cp artifacts/binaries-linux-amd64/bin-amd64/* dist/linux-amd64/
+          cp artifacts/binaries-linux-arm64/bin-arm64/* dist/linux-arm64/
+          chmod +x dist/linux-amd64/* dist/linux-arm64/*
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch OCI image (linux/amd64 + linux/arm64)
+        run: |
+          TAG="${GITHUB_REF_NAME:-latest}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx build --platform linux/amd64 \
+            -f docker/Dockerfile.prebuilt --build-arg BIN_DIR=dist/linux-amd64 \
+            -t "${IMAGE}:${TAG}-amd64" --push .
+          docker buildx build --platform linux/arm64 \
+            -f docker/Dockerfile.prebuilt --build-arg BIN_DIR=dist/linux-arm64 \
+            -t "${IMAGE}:${TAG}-arm64" --push .
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            docker buildx imagetools create -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" \
+              "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          else
+            docker buildx imagetools create -t "${IMAGE}:${TAG}" \
+              "${IMAGE}:${TAG}-amd64" "${IMAGE}:${TAG}-arm64"
+          fi
+
+  github-release:
+    name: Create GitHub Release & Notify Homebrew Tap
+    needs: [build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          path: artifacts
+      - name: Collect tarballs and generate SHA256SUMS
+        run: |
+          mkdir -p release-assets
+          find artifacts -name 'rd-mcp-*.tar.gz' -exec cp {} release-assets/ \;
+          (cd release-assets && sha256sum rd-mcp-*.tar.gz > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+      - name: Publish tarballs and SHA256SUMS to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --generate-notes
+      - name: Trigger Homebrew tap auto-update (optional, if configured)
+        if: env.HOMEBREW_TAP_TOKEN != '' && env.HOMEBREW_TAP_REPO != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+        run: |
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+            "https://api.github.com/repos/${HOMEBREW_TAP_REPO}/dispatches" \
+            -d "{\"event_type\":\"release-published\",\"client_payload\":{\"tag\":\"${GITHUB_REF_NAME}\"}}"

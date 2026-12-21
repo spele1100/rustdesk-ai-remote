@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1.7
+# Fast runtime OCI image that packages precompiled rd-mcp, rd-mcp-devices, and headless-client
+# binaries (from CI artifacts or a release tarball). Works with Docker and Apple Containers.
+#
+# Example:
+#   docker build -f docker/Dockerfile.prebuilt --build-arg BIN_DIR=dist/linux-amd64 -t rd-mcp:latest .
+#   container build -f docker/Dockerfile.prebuilt --build-arg BIN_DIR=dist/linux-arm64 -t rd-mcp:latest .
+
+FROM ubuntu:24.04
+ARG DEBIAN_FRONTEND=noninteractive
+ARG BIN_DIR=dist/bin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        ffmpeg \
+        tesseract-ocr \
+        libasound2t64 \
+        libgstreamer1.0-0 \
+        libgstreamer-plugins-base1.0-0 \
+        libgtk-3-0t64 \
+        libpulse0 \
+        libssl3t64 \
+        libxcb-randr0 \
+        libxcb-shape0 \
+        libxcb-xfixes0 \
+        libxdo3 \
+        libxfixes3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -m -d /data -s /usr/sbin/nologin rdmcp \
+    && mkdir -p /opt/rd-mcp /data/devices /data/recordings /etc/rd-mcp \
+    && chown -R rdmcp:rdmcp /data
+
+COPY ${BIN_DIR}/rd-mcp /opt/rd-mcp/rd-mcp
+COPY ${BIN_DIR}/rd-mcp-devices /opt/rd-mcp/rd-mcp-devices
+COPY ${BIN_DIR}/headless-client /opt/rd-mcp/headless-client
+COPY LICENSE /opt/rd-mcp/LICENSE
+
+RUN chmod 755 /opt/rd-mcp/rd-mcp /opt/rd-mcp/rd-mcp-devices /opt/rd-mcp/headless-client
+
+USER rdmcp
+WORKDIR /data
+ENV HOME=/data \
+    RUST_LOG=info \
+    PATH="/opt/rd-mcp:${PATH}"
+
+EXPOSE 8090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD sh -c 'curl -fsS http://127.0.0.1:8090/healthz || curl -fsSk https://127.0.0.1:8090/healthz' || exit 1
+
+ENTRYPOINT ["/opt/rd-mcp/rd-mcp"]
+CMD [ \
+    "--http", \
+    "--listen", "0.0.0.0:8090", \
+    "--devices-db", "/data/devices/devices.db", \
+    "--devices-key", "/data/devices/devices.key" \
+]

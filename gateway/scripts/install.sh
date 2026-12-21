@@ -24,9 +24,13 @@ while [ $# -gt 0 ]; do
 done
 
 src=$(cd "$(dirname "$0")" && pwd)
-for f in rd-mcp rd-mcp-devices headless-client README.md LICENSE SHA256SUMS; do
+for f in rd-mcp rd-mcp-devices README.md LICENSE SHA256SUMS; do
     [ -f "$src/$f" ] || { echo "install.sh: $f is missing next to install.sh ($src)" >&2; exit 1; }
 done
+has_headless=0
+if [ -f "$src/headless-client" ]; then
+    has_headless=1
+fi
 case "$prefix" in
     *[![:print:]]*|*" "*) echo "install.sh: unsupported characters in the install path: $prefix" >&2; exit 2 ;;
 esac
@@ -40,8 +44,10 @@ fi
 # Verify the payload before anything is written.
 if command -v sha256sum >/dev/null 2>&1; then
     (cd "$src" && sha256sum -c --quiet SHA256SUMS) || { echo "install.sh: checksum mismatch, nothing installed" >&2; exit 1; }
+elif command -v shasum >/dev/null 2>&1; then
+    (cd "$src" && shasum -a 256 -c --quiet SHA256SUMS) || { echo "install.sh: checksum mismatch, nothing installed" >&2; exit 1; }
 else
-    echo "install.sh: notice: sha256sum not found, checksums not verified"
+    echo "install.sh: notice: sha256sum/shasum not found, checksums not verified"
 fi
 
 parent=$(dirname "$prefix")
@@ -50,11 +56,18 @@ mkdir -p "$parent" 2>/dev/null || { echo "install.sh: cannot create $parent (per
 # Stage next to the destination, then move the files in one by one (replaces a running binary).
 stage=$(mktemp -d "$parent/.rd-mcp-install.XXXXXX") || exit 1
 trap 'rm -rf "$stage"' EXIT INT HUP TERM
-cp "$src/rd-mcp" "$src/rd-mcp-devices" "$src/headless-client" "$src/README.md" "$src/LICENSE" "$stage/"
-chmod 755 "$stage/rd-mcp" "$stage/rd-mcp-devices" "$stage/headless-client"
+cp "$src/rd-mcp" "$src/rd-mcp-devices" "$src/README.md" "$src/LICENSE" "$stage/"
+chmod 755 "$stage/rd-mcp" "$stage/rd-mcp-devices"
+if [ "$has_headless" = 1 ]; then
+    cp "$src/headless-client" "$stage/"
+    chmod 755 "$stage/headless-client"
+fi
 
 mkdir -p "$prefix"
-for f in rd-mcp rd-mcp-devices headless-client README.md LICENSE; do mv -f "$stage/$f" "$prefix/$f"; done
+for f in rd-mcp rd-mcp-devices README.md LICENSE; do mv -f "$stage/$f" "$prefix/$f"; done
+if [ "$has_headless" = 1 ]; then
+    mv -f "$stage/headless-client" "$prefix/headless-client"
+fi
 
 if [ -n "$bin_dir" ]; then
     if { [ -d "$bin_dir" ] || mkdir -p "$bin_dir" 2>/dev/null; } && [ -w "$bin_dir" ] && ln -sfn "$prefix/rd-mcp" "$bin_dir/rd-mcp" && ln -sfn "$prefix/rd-mcp-devices" "$bin_dir/rd-mcp-devices"; then
