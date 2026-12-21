@@ -12,7 +12,7 @@ use common::Harness;
 use serde_json::{json, Value};
 
 fn pid_exists(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    Harness::pid_exists(pid)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -891,7 +891,7 @@ async fn password_goes_to_the_child_on_stdin_not_argv() {
     assert!(argv.contains(&"--password-stdin".to_string()), "{argv:?}");
     assert_eq!(argv.iter().filter(|a| *a == "--password-stdin").count(), 1, "{argv:?}");
     assert!(!argv.iter().any(|a| a == "-P"), "{argv:?}");
-    let environ = std::fs::read(format!("/proc/{pid}/environ").to_string()).unwrap();
+    let environ = Harness::environ_of(pid);
     assert!(!environ.windows(password.len()).any(|w| w == password.as_bytes()), "password in the child's environment");
     // The child read exactly `<password>\n` on stdin and then EOF (reported by the mock).
     let s = h.wait_list(&id, |s| s["status"]["stdin_ok"].is_boolean(), "never reported its stdin", Duration::from_secs(5)).await;

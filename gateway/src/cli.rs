@@ -23,6 +23,20 @@ pub fn mcp_config_json(exe: &Path, config: Option<&Path>) -> String {
     format!("{}\n", serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { MCP_SERVER_KEY: entry } })).expect("json"))
 }
 
+/// The JSON for `--mcp-config --mcp-http`: a Streamable HTTP MCP client config entry.
+pub fn mcp_http_config_json(listen: std::net::SocketAddr, mcp_path: &str) -> String {
+    let url = format!("http://{listen}{mcp_path}");
+    let entry = serde_json::json!({
+        "url": url,
+        "headers": {
+            "Authorization": "Bearer ${RDAI_TOKEN}"
+        }
+    });
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { MCP_SERVER_KEY: entry } })).expect("json")
+    )
+}
 /// The arguments `mcp_config_json` puts in the snippet (unit-tested separately from the JSON).
 pub fn mcp_config_args(config: Option<&Path>) -> Vec<String> {
     let mut args = vec!["--mcp".to_string()];

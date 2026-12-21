@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -13,7 +12,27 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// The 1x1 PNG the mock answers every screenshot with.
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-const TOOLS: [&str; 7] = ["close_session", "connect", "input", "kill_all", "list_sessions", "screenshot", "session_status"];
+const TOOLS: [&str; 19] = [
+    "click_mark",
+    "click_text",
+    "clipboard",
+    "close_session",
+    "connect",
+    "file_transfer",
+    "find_text",
+    "input",
+    "kill_all",
+    "list_devices",
+    "list_sessions",
+    "reconnect",
+    "recording",
+    "screenshot",
+    "session_status",
+    "switch_display",
+    "system_action",
+    "terminal",
+    "wait_for_screen_change",
+];
 const PASSWORD: &str = "pw-mcp-secret";
 const KEY: &str = "mcp-server-key";
 
@@ -193,7 +212,7 @@ impl Drop for Mcp {
 }
 
 fn pid_exists(pid: u64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    common::Harness::pid_exists(pid as u32)
 }
 
 async fn wait_pid_gone(pid: u64) {
@@ -239,7 +258,9 @@ async fn initialize_and_tool_list() {
     for k in ["id", "max_width", "format"] {
         assert!(schema("screenshot")["properties"].get(k).is_some(), "{k}");
     }
-    assert_eq!(schema("input")["required"], json!(["id", "command"]));
+    assert_eq!(schema("input")["required"], json!(["id"]));
+    assert!(schema("input")["properties"].get("command").is_some());
+    assert!(schema("input")["properties"].get("commands").is_some());
     assert_eq!(schema("kill_all")["properties"], json!({}));
     assert_eq!(schema("list_sessions")["properties"], json!({}));
     assert_eq!(schema("close_session")["required"], json!(["id"]));
@@ -290,7 +311,7 @@ async fn connect_list_status_screenshot_input() {
     assert_eq!(shot["content"][0]["mimeType"], "image/jpeg", "{shot}");
     let r = m.call("screenshot", Some(json!({"id": id, "format": "gif"}))).await;
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text(&r).contains("format must be jpeg or png"), "{r}");
+    assert!(text(&r).contains("format must be jpeg, png, or webp"), "{r}");
 
     let r = m.call("input", Some(json!({"id": id, "command": {"type": "click", "x": 10, "y": 20}}))).await;
     assert_eq!(r["isError"], false, "{r}");
@@ -375,7 +396,7 @@ async fn nav_is_forwarded_and_its_reply_returned_as_is() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn input_rejected_when_not_connected() {
-    let mut m = Mcp::start(4, &[], &[]).await;
+    let mut m = Mcp::start(14, &[], &[]).await;
     // Still connecting.
     let id = m.connect_no_wait("200000004").await;
     let r = m.call("input", Some(json!({"id": &id, "command": {"type": "click", "x": 1, "y": 1}}))).await;
@@ -548,7 +569,7 @@ async fn connect_by_device_with_an_empty_server() {
     // `start` passes a --default-server: it must not be used for the device.
     let mut m = Mcp::start(52, &refs, &[("MOCK_EXPECTED_STDIN_FILE", db.parent().unwrap().join("stdin.expected").to_str().unwrap())]).await;
     let argv_of = |pid: u64| -> Vec<String> {
-        std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap().split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect()
+        common::Harness::argv_of(pid as u32)
     };
     let r = m.call("connect", Some(json!({"device": "public-pc", "wait_s": 1}))).await;
     let sc = &r["structuredContent"];
