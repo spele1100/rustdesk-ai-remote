@@ -79,16 +79,35 @@ pub struct Config {
     pub http: bool,
 
     /// Print the MCP host config snippet for this installation (JSON, stdout) and exit.
+    /// Combine with `--mcp-http` to emit a Streamable HTTP MCP client config instead of stdio.
     #[arg(long, conflicts_with_all = ["mcp", "http", "doctor"])]
     pub mcp_config: bool,
 
     /// Check this installation (version, client binary) and exit. Non-zero when something is wrong.
-    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_config"])]
+    #[arg(long, conflicts_with_all = ["mcp", "http", "mcp_http", "mcp_config"])]
     pub doctor: bool,
 
     /// Serve the tools over MCP on stdio instead of HTTP. No token is needed; `--listen` is unused.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "mcp_http")]
     pub mcp: bool,
+
+    /// Serve MCP over Streamable HTTP at `--mcp-path` (default `/mcp`) on `--listen`.
+    /// May be combined with `--http` to expose both the REST API and Streamable HTTP MCP.
+    #[arg(long)]
+    pub mcp_http: bool,
+
+    /// URL path for the Streamable HTTP MCP endpoint.
+    #[arg(long, default_value = "/mcp")]
+    pub mcp_path: String,
+
+    /// Allowed `Host` headers for Streamable HTTP MCP (comma-separated, e.g. `rd-mcp:8090,localhost`).
+    /// When omitted and bound to loopback, defaults to loopback hosts; use `*` behind a trusted proxy.
+    #[arg(long, value_delimiter = ',')]
+    pub allowed_hosts: Vec<String>,
+
+    /// Bind stdio `--mcp` mode to a named `[[agents]]` policy from `--config`.
+    #[arg(long)]
+    pub agent: Option<String>,
 
     /// HTTP control API bind address. Port 0 picks a free port and prints `LISTENING <addr>` on stdout.
     #[arg(long, default_value = "127.0.0.1:8090")]
@@ -147,6 +166,50 @@ pub struct Config {
     /// store is still empty; default `~/.config/rd-mcp/devices.key`.
     #[arg(long)]
     pub devices_key: Option<std::path::PathBuf>,
+
+    /// Automatically reconnect sessions that drop unexpectedly (with state verification).
+    #[arg(long)]
+    pub auto_reconnect: bool,
+
+    /// Maximum automatic reconnection attempts per disconnect event.
+    #[arg(long, default_value_t = 5)]
+    pub max_reconnect_attempts: u32,
+
+    /// Initial backoff delay before the first automatic reconnect attempt (milliseconds).
+    #[arg(long, default_value_t = 1000)]
+    pub reconnect_backoff_ms: u64,
+
+    /// Maximum exponential backoff delay between reconnect attempts (milliseconds).
+    #[arg(long, default_value_t = 30_000)]
+    pub reconnect_max_backoff_ms: u64,
+
+    /// Directory where QA session recordings are stored (default `~/.local/share/rd-mcp/recordings`).
+    #[arg(long)]
+    pub recordings_dir: Option<std::path::PathBuf>,
+
+    /// Automatically record every new session for QA evidence.
+    #[arg(long)]
+    pub record_all: bool,
+
+    /// Best-effort MP4 export via `ffmpeg` when a session recording stops.
+    #[arg(long)]
+    pub record_video: bool,
+
+    /// Maximum file size in bytes allowed for upload/download file transfers (default 10 MiB).
+    #[arg(long, default_value_t = 10 * 1024 * 1024)]
+    pub max_file_transfer_bytes: usize,
+
+    /// Default screenshot `max_width` applied when the caller does not specify one.
+    #[arg(long)]
+    pub screenshot_max_width: Option<u32>,
+
+    /// Default screenshot JPEG `quality` (1..=100) applied when the caller does not specify one.
+    #[arg(long)]
+    pub screenshot_quality: Option<u8>,
+
+    /// Per-agent ACL policies loaded from `[[agents]]` in the `--config` TOML file.
+    #[arg(skip)]
+    pub agents: Vec<crate::policy::AgentConfig>,
 }
 
 impl Config {
@@ -159,6 +222,36 @@ impl Config {
     pub fn devices_key_path(&self) -> PathBuf {
         self.devices_key.clone().unwrap_or_else(default_devices_key)
     }
+
+    /// Directory for QA session recordings.
+    pub fn recordings_dir_path(&self) -> PathBuf {
+        self.recordings_dir.clone().unwrap_or_else(default_recordings_dir)
+    }
+
+    /// Whether the HTTP REST API routes (`/sessions`, `/devices`, `/kill`, etc.) should be served.
+    /// Always true in HTTP / Streamable-HTTP MCP mode (`!self.mcp`).
+    pub fn serve_rest_api(&self) -> bool {
+        !self.mcp
+    }
+
+    /// Whether Streamable HTTP MCP should be mounted at `mcp_path`.
+    pub fn serve_mcp_http(&self) -> bool {
+        !self.mcp && self.mcp_http
+    }
+}
+
+/// `~/.local/share/rd-mcp/recordings`.
+pub fn default_recordings_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".local")
+                .join("share")
+        })
+        .join(PRODUCT_NAME)
+        .join("recordings")
 }
 
 /// `~/.config/rd-mcp/devices.db`.
@@ -192,6 +285,21 @@ struct FileConfig {
     server: Option<ServerSection>,
     devices_db: Option<PathBuf>,
     devices_key: Option<PathBuf>,
+    mcp_http: Option<bool>,
+    mcp_path: Option<String>,
+    allowed_hosts: Option<Vec<String>>,
+    auto_reconnect: Option<bool>,
+    max_reconnect_attempts: Option<u32>,
+    reconnect_backoff_ms: Option<u64>,
+    reconnect_max_backoff_ms: Option<u64>,
+    recordings_dir: Option<PathBuf>,
+    record_all: Option<bool>,
+    record_video: Option<bool>,
+    max_file_transfer_bytes: Option<usize>,
+    screenshot_max_width: Option<u32>,
+    screenshot_quality: Option<u8>,
+    #[serde(default)]
+    agents: Vec<crate::policy::AgentConfig>,
 }
 
 /// `[server]` in the config file: device-level RustDesk settings.
@@ -219,6 +327,7 @@ impl Config {
         let Some(path) = cfg.config.clone() else {
             cfg.apply_default_client_command()?;
             cfg.check_client_command()?;
+            cfg.validate_extra()?;
             return Ok(cfg);
         };
         let text = std::fs::read_to_string(&path).map_err(|e| format!("--config {}: cannot read: {e}", path.display()))?;
@@ -233,7 +342,22 @@ impl Config {
         cfg.ws_ports().map_err(|e| format!("--config {}: {e}", path.display()))?;
         cfg.apply_default_client_command()?;
         cfg.check_client_command()?;
+        cfg.validate_extra()?;
         Ok(cfg)
+    }
+
+    fn validate_extra(&self) -> Result<(), String> {
+        if let Some(q) = self.screenshot_quality {
+            if !(1..=100).contains(&q) {
+                return Err("screenshot_quality must be between 1 and 100".into());
+            }
+        }
+        if !self.mcp_path.starts_with('/') {
+            return Err("mcp_path must start with '/'".into());
+        }
+        // Validate agent configs early so startup fails cleanly on bad TOML policies.
+        crate::policy::PolicyRegistry::build(&self.token, &self.agents)?;
+        Ok(())
     }
 
     /// Refuse a client command template that names `{password}`. `--doctor` is exempt here: it
@@ -294,6 +418,48 @@ impl Config {
         }
         if let (Some(v), false) = (file.devices_key, from_cli("devices_key")) {
             self.devices_key = Some(v);
+        }
+        if let (Some(v), false) = (file.mcp_http, from_cli("mcp_http")) {
+            self.mcp_http = v;
+        }
+        if let (Some(v), false) = (file.mcp_path, from_cli("mcp_path")) {
+            self.mcp_path = v;
+        }
+        if let (Some(v), false) = (file.allowed_hosts, from_cli("allowed_hosts")) {
+            self.allowed_hosts = v;
+        }
+        if let (Some(v), false) = (file.auto_reconnect, from_cli("auto_reconnect")) {
+            self.auto_reconnect = v;
+        }
+        if let (Some(v), false) = (file.max_reconnect_attempts, from_cli("max_reconnect_attempts")) {
+            self.max_reconnect_attempts = v;
+        }
+        if let (Some(v), false) = (file.reconnect_backoff_ms, from_cli("reconnect_backoff_ms")) {
+            self.reconnect_backoff_ms = v;
+        }
+        if let (Some(v), false) = (file.reconnect_max_backoff_ms, from_cli("reconnect_max_backoff_ms")) {
+            self.reconnect_max_backoff_ms = v;
+        }
+        if let (Some(v), false) = (file.recordings_dir, from_cli("recordings_dir")) {
+            self.recordings_dir = Some(v);
+        }
+        if let (Some(v), false) = (file.record_all, from_cli("record_all")) {
+            self.record_all = v;
+        }
+        if let (Some(v), false) = (file.record_video, from_cli("record_video")) {
+            self.record_video = v;
+        }
+        if let (Some(v), false) = (file.max_file_transfer_bytes, from_cli("max_file_transfer_bytes")) {
+            self.max_file_transfer_bytes = v;
+        }
+        if let (Some(v), false) = (file.screenshot_max_width, from_cli("screenshot_max_width")) {
+            self.screenshot_max_width = Some(v);
+        }
+        if let (Some(v), false) = (file.screenshot_quality, from_cli("screenshot_quality")) {
+            self.screenshot_quality = Some(v);
+        }
+        if !file.agents.is_empty() {
+            self.agents = file.agents;
         }
     }
 

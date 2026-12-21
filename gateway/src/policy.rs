@@ -1,0 +1,452 @@
+//! Per-agent device permissions (ACL) and token authentication.
+//!
+//! When no `[[agents]]` are configured, the gateway works with the single master `RDAI_TOKEN`
+//! (or unrestricted stdio `--mcp`) exactly as upstream. When `[[agents]]` are configured in
+//! `rd-mcp.toml`, each agent gets its own bearer token (from `token_env` or `token_sha256`),
+//! device allowlist globs, capability flags, session ownership isolation, and concurrency cap.
+//! Stdio `--mcp` can also bind to a named agent via `--agent <name>`.
+
+use std::sync::Arc;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::devices::Device;
+use crate::error::ApiError;
+
+/// One `[[agents]]` entry in the TOML config file.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Unique name of the agent (e.g. "qa-bot", "grokbot").
+    pub name: String,
+    /// Name of an environment variable holding this agent's bearer token.
+    /// Never put raw tokens in the TOML file.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Hex-encoded SHA-256 digest of this agent's bearer token (64 hex chars).
+    #[serde(default)]
+    pub token_sha256: Option<String>,
+    /// Allowed device names (supports `*` and `?` globs). Empty = no store devices allowed.
+    #[serde(default)]
+    pub devices: Vec<String>,
+    /// Whether this agent may connect to arbitrary `target_id`s outside the device store.
+    #[serde(default)]
+    pub allow_ad_hoc: bool,
+    /// Whether this agent may send input commands (false = read-only observer).
+    #[serde(default = "default_true")]
+    pub allow_input: bool,
+    /// Whether this agent may read/write the remote clipboard.
+    #[serde(default = "default_true")]
+    pub allow_clipboard: bool,
+    /// Whether this agent may list/download/upload/delete remote files.
+    #[serde(default)]
+    pub allow_file_transfer: bool,
+    /// Whether `kill_all` closes sessions owned by other agents (false = own sessions only).
+    #[serde(default)]
+    pub allow_kill_all: bool,
+    /// Maximum concurrent non-disconnected sessions owned by this agent.
+    #[serde(default)]
+    pub max_sessions: Option<usize>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Active policy for one non-admin agent.
+#[derive(Clone, Debug)]
+pub struct AgentPolicy {
+    pub name: String,
+    pub devices: Vec<String>,
+    pub allow_ad_hoc: bool,
+    pub allow_input: bool,
+    pub allow_clipboard: bool,
+    pub allow_file_transfer: bool,
+    pub allow_kill_all: bool,
+    pub max_sessions: Option<usize>,
+}
+
+impl AgentPolicy {
+    pub fn matches_device(&self, device_name: &str) -> bool {
+        self.devices.iter().any(|pat| glob_match(pat, device_name))
+    }
+}
+
+/// Resolved caller identity attached to every HTTP / Streamable-HTTP MCP / stdio MCP call.
+#[derive(Clone, Debug)]
+pub enum AgentIdentity {
+    /// Master token or unrestricted stdio mode: full access.
+    Admin,
+    /// Restricted agent bound to an [`AgentPolicy`].
+    Agent(Arc<AgentPolicy>),
+}
+
+impl AgentIdentity {
+    pub fn agent_name(&self) -> Option<&str> {
+        match self {
+            AgentIdentity::Admin => None,
+            AgentIdentity::Agent(p) => Some(&p.name),
+        }
+    }
+
+    pub fn is_admin(&self) -> bool {
+        matches!(self, AgentIdentity::Admin)
+    }
+
+    pub fn can_access_device(&self, device_name: &str) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Agent(p) if p.matches_device(device_name) => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' is not permitted to access device '{device_name}'",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn can_ad_hoc(&self) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Agent(p) if p.allow_ad_hoc => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' is not permitted to open ad-hoc target_id sessions (use a permitted device name)",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn can_input(&self) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Agent(p) if p.allow_input => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' is read-only (input commands are not permitted)",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn can_clipboard(&self) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Agent(p) if p.allow_clipboard => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' is not permitted to access clipboard",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn can_file_transfer(&self) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Agent(p) if p.allow_file_transfer => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' is not permitted to transfer files",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn can_access_session(&self, owner: Option<&str>) -> Result<(), ApiError> {
+        match self {
+            AgentIdentity::Admin => Ok(()),
+            AgentIdentity::Agent(p) if owner == Some(p.name.as_str()) => Ok(()),
+            AgentIdentity::Agent(p) => Err(ApiError::forbidden(format!(
+                "agent '{}' does not own this session",
+                p.name
+            ))),
+        }
+    }
+
+    pub fn can_kill_all_global(&self) -> bool {
+        match self {
+            AgentIdentity::Admin => true,
+            AgentIdentity::Agent(p) => p.allow_kill_all,
+        }
+    }
+
+    pub fn check_session_limit(&self, active_owned: usize) -> Result<(), ApiError> {
+        if let AgentIdentity::Agent(p) = self {
+            if let Some(limit) = p.max_sessions {
+                if active_owned >= limit {
+                    return Err(ApiError::too_many_requests(format!(
+                        "agent '{}' reached max_sessions limit ({limit})",
+                        p.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn filter_devices<'a>(&self, devices: &'a [Device]) -> Vec<&'a Device> {
+        match self {
+            AgentIdentity::Admin => devices.iter().collect(),
+            AgentIdentity::Agent(p) => devices.iter().filter(|d| p.matches_device(&d.name)).collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ResolvedAgent {
+    policy: Arc<AgentPolicy>,
+    /// Pre-hashed SHA-256 of the expected bearer token (never stores plaintext in logs or Debug).
+    token_hash: Option<[u8; 32]>,
+}
+
+/// Registry of master token + configured per-agent policies.
+#[derive(Clone, Default)]
+pub struct PolicyRegistry {
+    master_token_hash: Option<[u8; 32]>,
+    agents: Vec<ResolvedAgent>,
+}
+
+impl PolicyRegistry {
+    pub fn build(master_token: &str, configs: &[AgentConfig]) -> Result<Self, String> {
+        let master_token_hash = (!master_token.trim().is_empty()).then(|| sha256_bytes(master_token.trim().as_bytes()));
+        let mut seen = std::collections::HashSet::new();
+        let mut agents = Vec::with_capacity(configs.len());
+        for c in configs {
+            let name = c.name.trim();
+            if name.is_empty() {
+                return Err("[[agents]] entry has an empty name".into());
+            }
+            if !seen.insert(name.to_string()) {
+                return Err(format!("duplicate [[agents]] name '{name}'"));
+            }
+            if c.token_env.is_some() && c.token_sha256.is_some() {
+                return Err(format!("agent '{name}': set either token_env or token_sha256, not both"));
+            }
+            let token_hash = if let Some(env_name) = c.token_env.as_deref() {
+                let env_name = env_name.trim();
+                if env_name.is_empty() {
+                    return Err(format!("agent '{name}': token_env must not be empty"));
+                }
+                match std::env::var(env_name) {
+                    Ok(val) if !val.trim().is_empty() => Some(sha256_bytes(val.trim().as_bytes())),
+                    _ => None, // env var unset: agent cannot auth over HTTP, but still usable via `--mcp --agent`
+                }
+            } else if let Some(hex_str) = c.token_sha256.as_deref() {
+                Some(parse_sha256_hex(hex_str.trim()).map_err(|e| format!("agent '{name}': token_sha256: {e}"))?)
+            } else {
+                None
+            };
+            agents.push(ResolvedAgent {
+                policy: Arc::new(AgentPolicy {
+                    name: name.to_string(),
+                    devices: c.devices.clone(),
+                    allow_ad_hoc: c.allow_ad_hoc,
+                    allow_input: c.allow_input,
+                    allow_clipboard: c.allow_clipboard,
+                    allow_file_transfer: c.allow_file_transfer,
+                    allow_kill_all: c.allow_kill_all,
+                    max_sessions: c.max_sessions,
+                }),
+                token_hash,
+            });
+        }
+        Ok(PolicyRegistry { master_token_hash, agents })
+    }
+
+    /// True if either the master token or at least one agent has an active HTTP token.
+    pub fn has_any_http_token(&self) -> bool {
+        self.master_token_hash.is_some() || self.agents.iter().any(|a| a.token_hash.is_some())
+    }
+
+    pub fn agent_count(&self) -> usize {
+        self.agents.len()
+    }
+
+    /// Authenticate a raw bearer token (constant-time SHA-256 comparison).
+    pub fn authenticate(&self, bearer: &str) -> Option<AgentIdentity> {
+        let trimmed = bearer.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let given = sha256_bytes(trimmed.as_bytes());
+        if let Some(master) = &self.master_token_hash {
+            if constant_time_eq(&given, master) {
+                return Some(AgentIdentity::Admin);
+            }
+        }
+        for agent in &self.agents {
+            if let Some(expected) = &agent.token_hash {
+                if constant_time_eq(&given, expected) {
+                    return Some(AgentIdentity::Agent(agent.policy.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up a named agent for `--mcp --agent <name>` stdio mode.
+    pub fn by_name(&self, name: &str) -> Option<AgentIdentity> {
+        self.agents
+            .iter()
+            .find(|a| a.policy.name == name)
+            .map(|a| AgentIdentity::Agent(a.policy.clone()))
+    }
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize().into()
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn parse_sha256_hex(s: &str) -> Result<[u8; 32], String> {
+    if s.len() != 64 {
+        return Err(format!("expected 64 hex characters, got {}", s.len()));
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+        let hi = hex_val(chunk[0]).ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = hex_val(chunk[1]).ok_or_else(|| "invalid hex character".to_string())?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Simple glob matcher supporting `*` (0+ chars) and `?` (1 char).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_sha256(s: &str) -> String {
+        sha256_bytes(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn glob_matching() {
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("win-qa-*", "win-qa-01"));
+        assert!(!glob_match("win-qa-*", "linux-qa-01"));
+        assert!(glob_match("android-?", "android-1"));
+        assert!(!glob_match("android-?", "android-12"));
+        assert!(glob_match("exact", "exact"));
+        assert!(!glob_match("exact", "exact2"));
+        assert!(glob_match("a*b*c", "axxxbyyyc"));
+    }
+
+    #[test]
+    fn registry_auth_and_acl_enforcement() {
+        let cfg = vec![
+            AgentConfig {
+                name: "qa-bot".into(),
+                token_env: None,
+                token_sha256: Some(hex_sha256("qa-secret-token")),
+                devices: vec!["win-qa-*".into(), "android-1".into()],
+                allow_ad_hoc: false,
+                allow_input: true,
+                allow_clipboard: true,
+                allow_file_transfer: false,
+                allow_kill_all: false,
+                max_sessions: Some(2),
+            },
+            AgentConfig {
+                name: "observer".into(),
+                token_env: None,
+                token_sha256: Some(hex_sha256("obs-secret-token")),
+                devices: vec!["*".into()],
+                allow_ad_hoc: false,
+                allow_input: false,
+                allow_clipboard: false,
+                allow_file_transfer: false,
+                allow_kill_all: false,
+                max_sessions: Some(1),
+            },
+        ];
+        let reg = PolicyRegistry::build("master-token", &cfg).unwrap();
+        assert!(reg.authenticate("master-token").unwrap().is_admin());
+        assert!(reg.authenticate("wrong").is_none());
+
+        let qa = reg.authenticate("qa-secret-token").unwrap();
+        assert_eq!(qa.agent_name(), Some("qa-bot"));
+        assert!(qa.can_access_device("win-qa-01").is_ok());
+        assert!(qa.can_access_device("android-1").is_ok());
+        assert!(qa.can_access_device("prod-db").is_err());
+        assert!(qa.can_ad_hoc().is_err());
+        assert!(qa.can_input().is_ok());
+        assert!(qa.can_clipboard().is_ok());
+        assert!(qa.can_file_transfer().is_err());
+        assert!(qa.can_access_session(Some("qa-bot")).is_ok());
+        assert!(qa.can_access_session(Some("observer")).is_err());
+        assert!(qa.can_access_session(None).is_err());
+        assert!(qa.check_session_limit(1).is_ok());
+        assert!(qa.check_session_limit(2).is_err());
+
+        let obs = reg.by_name("observer").unwrap();
+        assert!(obs.can_access_device("prod-db").is_ok());
+        assert!(obs.can_input().is_err());
+        assert!(obs.can_clipboard().is_err());
+    }
+
+    #[test]
+    fn duplicate_and_invalid_agent_configs_rejected() {
+        let dup = vec![
+            AgentConfig {
+                name: "a".into(), token_env: None, token_sha256: None, devices: vec![],
+                allow_ad_hoc: false, allow_input: true, allow_clipboard: true,
+                allow_file_transfer: false, allow_kill_all: false, max_sessions: None,
+            },
+            AgentConfig {
+                name: "a".into(), token_env: None, token_sha256: None, devices: vec![],
+                allow_ad_hoc: false, allow_input: true, allow_clipboard: true,
+                allow_file_transfer: false, allow_kill_all: false, max_sessions: None,
+            },
+        ];
+        assert!(PolicyRegistry::build("m", &dup).is_err());
+
+        let bad_hex = vec![AgentConfig {
+            name: "a".into(), token_env: None, token_sha256: Some("short".into()), devices: vec![],
+            allow_ad_hoc: false, allow_input: true, allow_clipboard: true,
+            allow_file_transfer: false, allow_kill_all: false, max_sessions: None,
+        }];
+        assert!(PolicyRegistry::build("m", &bad_hex).is_err());
+    }
+}

@@ -1,14 +1,13 @@
-//! Session manager: one client process per session, a supervisor task per session, the lease reaper.
+//! Session manager: one client process per session, a supervisor task per session, the lease reaper,
+//! automatic reconnection with state verification, per-agent ACL enforcement, and QA recording.
 //!
 //! A session's client process is either spawned by this gateway or adopted at startup: a client
 //! that outlived the previous gateway process is still answering on a port of `--ws-port-range`.
 
-/// Signal number of SIGKILL on Linux.
+/// Signal number of SIGKILL on Unix.
 const SIGKILL: i32 = 9;
 
-// The only libc call the gateway makes, declared here instead of adding a dependency on the
-// `libc` crate: terminating a client process that this gateway did not spawn, so it holds no
-// `Child` for it.
+// Terminating a client process that this gateway did not spawn, so it holds no `Child` for it.
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
@@ -17,19 +16,29 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use crate::client::{self, ClientError, Ws};
-use crate::config::{expand_command, normalize_server, validate_server, validate_target_id, Config, LaunchSpec, PASSWORD_STDIN_FLAG};
+use crate::config::{
+    expand_command, normalize_server, validate_server, validate_target_id, Config, LaunchSpec,
+    PASSWORD_STDIN_FLAG,
+};
 use crate::devices::{self, DeviceError};
 use crate::error::ApiError;
+use crate::image_util::{self, ScreenshotOptions};
 use crate::lease::{Expiry, Lease};
+use crate::policy::{AgentIdentity, PolicyRegistry};
+use crate::recording::{RecordingMeta, SessionRecorder};
 use crate::session::{ConnState, SessionInfo};
 
 /// Time the client gets to answer `release_all` before it is terminated anyway.
@@ -38,12 +47,115 @@ const RELEASE_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Time for one `status` poll.
 const STATUS_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Time for clipboard operations.
+pub(crate) const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time for file transfer operations.
+pub(crate) const FILE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connect + `status` request budget while probing a port of `--ws-port-range` at startup.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// How often an adopted client's process is checked for having exited.
 const EXIT_CHECK: Duration = Duration::from_millis(200);
 /// Upper bound for terminating a client process after the supervisor acknowledged.
 const TERMINATE_WAIT: Duration = Duration::from_secs(8);
+/// Upper bound waiting for a reconnected client to reach `connected` and verify state.
+const RECONNECT_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Loopback port allocator shared between `Manager` and session supervisors (for reconnects).
+struct PortAllocator {
+    ws_ports: (u16, u16),
+    next_ws_port: AtomicU16,
+}
+
+impl PortAllocator {
+    fn new(ws_ports: (u16, u16)) -> Self {
+        Self {
+            ws_ports,
+            next_ws_port: AtomicU16::new(ws_ports.0),
+        }
+    }
+
+    /// Pick a free loopback port for a client's WebSocket API.
+    fn alloc(&self) -> Option<u16> {
+        let (lo, hi) = self.ws_ports;
+        let span = (hi - lo) as u32 + 1;
+        for _ in 0..span {
+            let mut p = self.next_ws_port.fetch_add(1, Ordering::Relaxed);
+            if p < lo || p > hi {
+                self.next_ws_port.store(lo, Ordering::Relaxed);
+                p = lo;
+            }
+            if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+                return Some(p);
+            }
+        }
+        None
+    }
+}
+
+/// How to re-resolve credentials when reconnecting a session.
+/// Device-store sessions re-read & decrypt on demand (no plaintext kept in RAM).
+/// Ad-hoc sessions keep a `Zeroizing<String>` only when reconnect is possible.
+enum ReconnectSecret {
+    DeviceStore(String),
+    AdHoc(Option<Zeroizing<String>>),
+}
+
+struct ReconnectSpec {
+    cfg: Config,
+    ports: Arc<PortAllocator>,
+    target_id: String,
+    server: Option<String>,
+    key: Option<String>,
+    secret: ReconnectSecret,
+    auto_reconnect: bool,
+    max_attempts: u32,
+    backoff_ms: u64,
+    max_backoff_ms: u64,
+}
+
+impl ReconnectSpec {
+    /// Resolve password and spawn a fresh `headless-client` on a newly allocated loopback port.
+    async fn spawn_fresh(&self, session_id: &str) -> Result<(Child, u16), String> {
+        let password: Option<Zeroizing<String>> = match &self.secret {
+            ReconnectSecret::DeviceStore(name) => {
+                let store = open_store(&self.cfg).map_err(|e| format!("device store: {e}"))?;
+                let d = store.get(name).map_err(|e| format!("device '{name}': {e}"))?;
+                let pw = store.password(&d).map_err(|e| format!("device '{name}' password: {e}"))?;
+                Some(Zeroizing::new(pw.as_str().to_string()))
+            }
+            ReconnectSecret::AdHoc(pw) => pw.clone(),
+        };
+        let ws_port = self
+            .ports
+            .alloc()
+            .ok_or_else(|| "no free client port in --ws-port-range".to_string())?;
+        let ws_bind = "127.0.0.1";
+        let spec = LaunchSpec {
+            target_id: &self.target_id,
+            server: self.server.as_deref(),
+            key: self.key.as_deref(),
+            ws_port,
+            ws_bind,
+            gateway_pid: std::process::id(),
+        };
+        let mut argv = expand_command(self.cfg.client_command(), &spec)
+            .map_err(|e| format!("bad --client-command: {e}"))?;
+        let use_stdin = password.is_some();
+        if use_stdin && !argv.iter().any(|a| a == PASSWORD_STDIN_FLAG) {
+            argv.push(PASSWORD_STDIN_FLAG.to_string());
+        }
+        let mut child = spawn_client(&argv, use_stdin)
+            .await
+            .map_err(|e| format!("failed to launch client: {e}"))?;
+        if let Some(pw) = password.as_deref() {
+            send_password_on_stdin(&mut child, pw);
+        }
+        if let Some(stderr) = child.stderr.take() {
+            relay_stderr(stderr, session_id);
+        }
+        Ok((child, ws_port))
+    }
+}
 
 /// Commands sent to a session's supervisor task. The task is the only owner of the child process
 /// and of the WebSocket, so nothing is ever sent twice.
@@ -53,6 +165,9 @@ enum Cmd {
         timeout: Duration,
         reply: oneshot::Sender<Result<Value, ClientError>>,
     },
+    Reconnect {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Terminate {
         release_first: bool,
         reason: String,
@@ -60,9 +175,10 @@ enum Cmd {
     },
 }
 
-/// One live session: its record plus the channel to its supervisor.
+/// One live session: its record, QA recorder, plus the channel to its supervisor.
 pub struct Session {
-    info: std::sync::Arc<Mutex<SessionInfo>>,
+    info: Arc<Mutex<SessionInfo>>,
+    recorder: Arc<std::sync::Mutex<Option<SessionRecorder>>>,
     tx: mpsc::Sender<Cmd>,
 }
 
@@ -81,23 +197,48 @@ pub struct CreateBody {
     pub key: Option<String>,
     /// `host` (= `host:21116`) or `host:port`. Overrides the device's server. Empty = not given.
     pub server: Option<String>,
+    /// Override gateway default for automatic reconnection on unexpected disconnect.
+    #[serde(default)]
+    pub auto_reconnect: Option<bool>,
+    /// Override gateway default max reconnect attempts.
+    #[serde(default)]
+    pub max_reconnect_attempts: Option<u32>,
+    /// Override gateway default for QA session recording.
+    #[serde(default)]
+    pub record: Option<bool>,
+}
+
+/// File transfer operation requested through REST or MCP.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FileTransferRequest {
+    /// One of `list`, `download`, `upload`, `mkdir`, `remove`.
+    pub action: String,
+    /// Path on the remote machine.
+    pub remote_path: String,
+    /// Base64 file content (required for `upload`).
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    /// Include hidden files when listing (`list`).
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 pub struct Manager {
     cfg: Config,
-    ws_ports: (u16, u16),
-    next_ws_port: AtomicU16,
+    policy: PolicyRegistry,
+    ports: Arc<PortAllocator>,
     next_id: AtomicU64,
-    sessions: Mutex<HashMap<String, std::sync::Arc<Session>>>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
 impl Manager {
     pub fn new(cfg: Config) -> Result<Self, String> {
         let ws_ports = cfg.ws_ports()?;
+        let policy = PolicyRegistry::build(&cfg.token, &cfg.agents)?;
         Ok(Manager {
             cfg,
-            ws_ports,
-            next_ws_port: AtomicU16::new(ws_ports.0),
+            policy,
+            ports: Arc::new(PortAllocator::new(ws_ports)),
             next_id: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
         })
@@ -107,29 +248,32 @@ impl Manager {
         &self.cfg
     }
 
-    /// Pick a free loopback port for a client's WebSocket API. The client binds it right after;
-    /// the check only avoids ports we already know are taken.
-    fn alloc_ws_port(&self) -> Option<u16> {
-        let (lo, hi) = self.ws_ports;
-        let span = (hi - lo) as u32 + 1;
-        for _ in 0..span {
-            let mut p = self.next_ws_port.fetch_add(1, Ordering::Relaxed);
-            if p < lo || p > hi {
-                self.next_ws_port.store(lo, Ordering::Relaxed);
-                p = lo;
-            }
-            if TcpListener::bind(("127.0.0.1", p)).is_ok() {
-                return Some(p);
-            }
-        }
-        None
+    pub fn policy(&self) -> &PolicyRegistry {
+        &self.policy
     }
 
-    /// Launch a client process and start supervising it.
+    /// Launch a client process and start supervising it (admin identity).
     pub async fn create(&self, body: CreateBody, now: Instant) -> Result<Value, ApiError> {
-        // With `device`, the target and the password come from the device store (opened here, on
-        // first use). `server` and `key` in the request override the device's; `target_id` and
-        // `password` in the request are refused rather than silently ignored.
+        self.create_for(body, &AgentIdentity::Admin, now).await
+    }
+
+    /// Launch a client process on behalf of `actor`, enforcing per-agent ACLs and quotas.
+    pub async fn create_for(&self, body: CreateBody, actor: &AgentIdentity, now: Instant) -> Result<Value, ApiError> {
+        // Check concurrency quota for restricted agents.
+        if let Some(agent_name) = actor.agent_name() {
+            let sessions = self.sessions.lock().await;
+            let mut active = 0usize;
+            for s in sessions.values() {
+                let info = s.info.lock().await;
+                if info.owner_agent.as_deref() == Some(agent_name) && info.state != ConnState::Disconnected {
+                    active += 1;
+                }
+            }
+            drop(sessions);
+            actor.check_session_limit(active)?;
+        }
+
+        // Enforce device ACL or ad-hoc permission before touching the device store.
         let mut device = None;
         let mut password = body.password.clone();
         if let Some(name) = body.device.as_deref() {
@@ -138,11 +282,15 @@ impl Manager {
                     "device cannot be combined with password or target_id: both come from the device store (server and key may be given to override)",
                 ));
             }
+            actor.can_access_device(name)?;
             let store = open_store(&self.cfg).map_err(device_error)?;
             let d = store.get(name).map_err(device_error)?;
             password = Some(store.password(&d).map_err(device_error)?.as_str().to_string());
             device = Some(d);
+        } else {
+            actor.can_ad_hoc()?;
         }
+
         let target_id = match device.as_ref() {
             Some(d) => d.target_id.clone(),
             None => body
@@ -168,20 +316,18 @@ impl Manager {
             }
         }
         let ws_port = self
-            .alloc_ws_port()
+            .ports
+            .alloc()
             .ok_or_else(|| ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "no free client port in --ws-port-range"))?;
         let ws_bind = "127.0.0.1".to_string();
         let spec = LaunchSpec {
             target_id: &target_id,
-            // `None`: no server argument reaches the client, which then uses RustDesk's public one.
             server: server.as_deref(),
             key: key.as_deref(),
             ws_port,
             ws_bind: &ws_bind,
             gateway_pid: std::process::id(),
         };
-        // `argv` is never logged or stored. It never carries the password: with one, the child is
-        // started with `--password-stdin` and receives `<password>\n` on its stdin.
         let mut argv = expand_command(self.cfg.client_command(), &spec)
             .map_err(|e| ApiError::internal(format!("bad --client-command: {e}")))?;
         let use_stdin = password.is_some();
@@ -199,20 +345,59 @@ impl Manager {
             relay_stderr(stderr, &id);
         }
 
-        // A disabled bound is set to ten years: far beyond any real session, safe to add to an Instant.
+        let auto_reconnect = body.auto_reconnect.unwrap_or(self.cfg.auto_reconnect);
+        let max_reconnect_attempts = body.max_reconnect_attempts.unwrap_or(self.cfg.max_reconnect_attempts);
+        let record_now = body.record.unwrap_or(self.cfg.record_all);
+
+        let device_name = device.map(|d| d.name);
+        let reconnect_secret = match &device_name {
+            Some(name) => ReconnectSecret::DeviceStore(name.clone()),
+            None => ReconnectSecret::AdHoc(password.map(Zeroizing::new)),
+        };
+        let reconnect_spec = ReconnectSpec {
+            cfg: self.cfg.clone(),
+            ports: self.ports.clone(),
+            target_id: target_id.clone(),
+            server: server.clone(),
+            key: key.clone(),
+            secret: reconnect_secret,
+            auto_reconnect,
+            max_attempts: max_reconnect_attempts,
+            backoff_ms: self.cfg.reconnect_backoff_ms.max(50),
+            max_backoff_ms: self.cfg.reconnect_max_backoff_ms.max(self.cfg.reconnect_backoff_ms.max(50)),
+        };
+
+        let recorder_opt = if record_now {
+            let meta = RecordingMeta {
+                session_id: id.clone(),
+                target_id: target_id.clone(),
+                device: device_name.clone(),
+                server: server.clone().unwrap_or_default(),
+                agent: actor.agent_name().map(str::to_string),
+            };
+            Some(
+                SessionRecorder::start(&self.cfg.recordings_dir_path(), meta, self.cfg.record_video)
+                    .map_err(ApiError::internal)?,
+            )
+        } else {
+            None
+        };
+        let recording_view = recorder_opt.as_ref().map(SessionRecorder::view);
+        let recorder = Arc::new(std::sync::Mutex::new(recorder_opt));
+
         let ten_years = Duration::from_secs(10 * 365 * 86_400);
         let lease = Lease::new(
             self.cfg.idle_lease().unwrap_or(ten_years),
             self.cfg.hard_cap().unwrap_or(ten_years),
             now,
         );
-        let info = std::sync::Arc::new(Mutex::new(SessionInfo {
+        let info = Arc::new(Mutex::new(SessionInfo {
             id: id.clone(),
             target_id: target_id.clone(),
-            // Empty: the client runs on RustDesk's public server (no server argument).
             server: server.clone().unwrap_or_default(),
             key,
-            device: device.map(|d| d.name),
+            device: device_name,
+            owner_agent: actor.agent_name().map(str::to_string),
             pid: child.id(),
             created_ms: crate::timeutil::now_ms(),
             state: ConnState::Connecting,
@@ -224,23 +409,40 @@ impl Manager {
             last_action_ms: None,
             expired: None,
             lease,
+            auto_reconnect,
+            max_reconnect_attempts,
+            reconnect_count: 0,
+            reconnect_attempts: 0,
+            reconnected_ms: None,
+            verified_ms: None,
+            state_changed_on_reconnect: None,
+            recording: recording_view,
         }));
         let (tx, rx) = mpsc::channel(32);
         let poll_connecting = Duration::from_millis(self.cfg.poll_connecting_ms.max(50));
         let poll_connected = Duration::from_millis(self.cfg.poll_connected_ms.max(poll_connecting.as_millis() as u64));
-        tokio::spawn(supervise(Owned::Child(child), info.clone(), ws_port, poll_connecting, poll_connected, rx));
-        let session = std::sync::Arc::new(Session { info: info.clone(), tx });
+        tokio::spawn(supervise(
+            Owned::Child(child),
+            info.clone(),
+            recorder.clone(),
+            Some(reconnect_spec),
+            ws_port,
+            poll_connecting,
+            poll_connected,
+            rx,
+        ));
+        let session = Arc::new(Session {
+            info: info.clone(),
+            recorder,
+            tx,
+        });
         self.sessions.lock().await.insert(id.clone(), session);
         let pid = info.lock().await.pid;
-        info!(session = %id, target = %target_id, ?pid, ws_port, "session created");
+        info!(session = %id, target = %target_id, ?pid, ws_port, auto_reconnect, "session created");
         let view = info.lock().await.view(now);
         Ok(view)
     }
 
-    /// The server a session is started with: `None` = the client gets no `-s` and uses RustDesk's
-    /// public server. In order: the request's `server`, the device's stored server (empty = the
-    /// public server; `--default-server` is not consulted for a device), then, for a session
-    /// without a device, `--default-server`. A value without a port means `host:21116`.
     fn resolve_server(&self, request: Option<&str>, device: Option<&devices::Device>) -> Result<Option<String>, ApiError> {
         let given = request.filter(|s| !s.trim().is_empty());
         let server = match (given, device) {
@@ -263,15 +465,22 @@ impl Manager {
     }
 
     pub async fn list(&self, now: Instant) -> Value {
+        self.list_for(&AgentIdentity::Admin, now).await
+    }
+
+    pub async fn list_for(&self, actor: &AgentIdentity, now: Instant) -> Value {
         let sessions = self.sessions.lock().await;
         let mut views: Vec<Value> = Vec::with_capacity(sessions.len());
         for s in sessions.values() {
-            views.push(s.info.lock().await.view(now));
+            let info = s.info.lock().await;
+            if actor.can_access_session(info.owner_agent.as_deref()).is_ok() {
+                views.push(info.view(now));
+            }
         }
         json!({ "sessions": views })
     }
 
-    async fn get(&self, id: &str) -> Result<std::sync::Arc<Session>, ApiError> {
+    async fn get(&self, id: &str) -> Result<Arc<Session>, ApiError> {
         self.sessions
             .lock()
             .await
@@ -280,34 +489,62 @@ impl Manager {
             .ok_or_else(|| ApiError::not_found(format!("session {id} not found")))
     }
 
-    /// `GET /sessions/{id}`. Reading does not renew the lease: only `input` and `screenshot` do.
-    /// A session nobody acts on expires, and the caller opens a new one.
-    pub async fn status(&self, id: &str, now: Instant) -> Result<Value, ApiError> {
+    async fn get_for(&self, id: &str, actor: &AgentIdentity) -> Result<Arc<Session>, ApiError> {
         let s = self.get(id).await?;
+        let owner = s.info.lock().await.owner_agent.clone();
+        actor.can_access_session(owner.as_deref())?;
+        Ok(s)
+    }
+
+    pub async fn status(&self, id: &str, now: Instant) -> Result<Value, ApiError> {
+        self.status_for(id, &AgentIdentity::Admin, now).await
+    }
+
+    pub async fn status_for(&self, id: &str, actor: &AgentIdentity, now: Instant) -> Result<Value, ApiError> {
+        let s = self.get_for(id, actor).await?;
         let view = s.info.lock().await.view(now);
         Ok(view)
     }
 
-    /// Adopt a client process that was started before this gateway and is still answering on
-    /// `ws_port`. `reply` is its answer to one `status` request. The session gets a new gateway id
-    /// and is supervised like a spawned one from here on, with these differences: no password is
-    /// known for it (so it is never reconnected or re-launched), and its lease starts at attach
-    /// time because the original creation time is unknown.
+    /// List named devices from the device store that `actor` is permitted to access.
+    /// Never creates the device store files if they do not exist yet, and never returns secrets.
+    pub fn list_devices_for(&self, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let db = self.cfg.devices_db_path();
+        if !db.exists() {
+            return Ok(json!({ "devices": [] }));
+        }
+        let store = open_store(&self.cfg).map_err(device_error)?;
+        let all = store.list().map_err(device_error)?;
+        let allowed = actor.filter_devices(&all);
+        let items: Vec<Value> = allowed
+            .into_iter()
+            .map(|d| {
+                json!({
+                    "name": d.name,
+                    "target_id": d.target_id,
+                    "server": d.server,
+                    "created_at": d.created_at,
+                    "updated_at": d.updated_at,
+                })
+            })
+            .collect();
+        Ok(json!({ "devices": items }))
+    }
+
     async fn adopt(&self, ws_port: u16, reply: &Value, now: Instant) -> Value {
         let target_id = reply.get("target_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let server = reply.get("server").and_then(Value::as_str).unwrap_or_default().to_string();
         let pid = listener_pid(ws_port);
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        // Same bounds as `create`: a disabled bound is set to ten years.
         let ten_years = Duration::from_secs(10 * 365 * 86_400);
         let lease = Lease::new(self.cfg.idle_lease().unwrap_or(ten_years), self.cfg.hard_cap().unwrap_or(ten_years), now);
-        let info = std::sync::Arc::new(Mutex::new(SessionInfo {
+        let info = Arc::new(Mutex::new(SessionInfo {
             id: id.clone(),
             target_id,
-            // As reported by the client; empty is shown as the public server, like a device's.
             server,
             key: None,
             device: None,
+            owner_agent: None,
             pid,
             created_ms: crate::timeutil::now_ms(),
             state: ConnState::Connecting,
@@ -319,8 +556,17 @@ impl Manager {
             last_action_ms: None,
             expired: None,
             lease,
+            auto_reconnect: false,
+            max_reconnect_attempts: 0,
+            reconnect_count: 0,
+            reconnect_attempts: 0,
+            reconnected_ms: None,
+            verified_ms: None,
+            state_changed_on_reconnect: None,
+            recording: None,
         }));
-        apply_status(&mut *info.lock().await, reply.clone());
+        let recorder = Arc::new(std::sync::Mutex::new(None));
+        apply_status(&mut *info.lock().await, &recorder, reply.clone());
         let state = info.lock().await.state;
         let (tx, rx) = mpsc::channel(32);
         let poll_connecting = Duration::from_millis(self.cfg.poll_connecting_ms.max(50));
@@ -328,6 +574,8 @@ impl Manager {
         tokio::spawn(supervise(
             Owned::Adopted(pid.and_then(AdoptedPid::new)),
             info.clone(),
+            recorder.clone(),
+            None,
             ws_port,
             poll_connecting,
             poll_connected,
@@ -342,15 +590,12 @@ impl Manager {
             state = %state.as_str(),
             "adopted a client process left running by an earlier gateway"
         );
-        self.sessions.lock().await.insert(id, std::sync::Arc::new(Session { info, tx }));
+        self.sessions.lock().await.insert(id, Arc::new(Session { info, recorder, tx }));
         view
     }
 
-    /// Probe every port of `--ws-port-range` for a client that is still running from an earlier
-    /// gateway. Empty or closed ports are skipped silently; so is anything that does not answer a
-    /// `status` request with a `status` frame carrying a `target_id`.
     pub async fn adopt_running_clients(&self) -> usize {
-        let (lo, hi) = self.ws_ports;
+        let (lo, hi) = self.ports.ws_ports;
         let mut n = 0;
         for port in lo..=hi {
             let found = match client::connect(port, PROBE_TIMEOUT).await {
@@ -382,7 +627,7 @@ impl Manager {
         n
     }
 
-    /// Forward one command to the client. `action` is the command type to record for input.
+    /// Forward one command to the client (admin identity).
     pub async fn forward(
         &self,
         id: &str,
@@ -391,7 +636,23 @@ impl Manager {
         action: Option<&str>,
         now: Instant,
     ) -> Result<Value, ApiError> {
-        let s = self.get(id).await?;
+        self.forward_for(id, value, timeout, action, &AgentIdentity::Admin, now).await
+    }
+
+    /// Forward one command to the client on behalf of `actor`.
+    pub async fn forward_for(
+        &self,
+        id: &str,
+        value: Value,
+        timeout: Duration,
+        action: Option<&str>,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if action.is_some() {
+            actor.can_input()?;
+        }
+        let s = self.get_for(id, actor).await?;
         {
             let info = s.info.lock().await;
             if info.state != ConnState::Connected || info.expired.is_some() {
@@ -401,7 +662,7 @@ impl Manager {
         let (tx, rx) = oneshot::channel();
         s.tx
             .send(Cmd::Request {
-                value,
+                value: value.clone(),
                 timeout,
                 reply: tx,
             })
@@ -418,6 +679,12 @@ impl Manager {
                 if let Some(a) = action {
                     info.last_action = Some(a.to_string());
                     info.last_action_ms = Some(crate::timeutil::now_ms());
+                    if let Ok(mut guard) = s.recorder.lock() {
+                        if let Some(rec) = guard.as_mut() {
+                            rec.record_input(a, &value);
+                            info.recording = Some(rec.view());
+                        }
+                    }
                 }
                 Ok(v)
             }
@@ -425,13 +692,294 @@ impl Manager {
         }
     }
 
-    /// `DELETE /sessions/{id}`: graceful close.
-    pub async fn delete(&self, id: &str, now: Instant) -> Result<Value, ApiError> {
-        self.close(id, now, "closed by DELETE").await
+    /// Capture a screenshot with optional gateway-side resizing, cropping, grayscale, and compression.
+    pub async fn screenshot_for(
+        &self,
+        id: &str,
+        mut opts: ScreenshotOptions,
+        timeout: Duration,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        if opts.max_width.is_none() {
+            opts.max_width = self.cfg.screenshot_max_width;
+        }
+        if opts.quality.is_none() {
+            opts.quality = self.cfg.screenshot_quality;
+        }
+        let cmd = opts.to_client_command();
+        let raw_reply = self.forward_for(id, cmd, timeout, None, actor, now).await?;
+        let reply = image_util::postprocess_reply(raw_reply, &opts)?;
+        if reply.get("type").and_then(Value::as_str) == Some("screenshot") {
+            if let Ok(s) = self.get(id).await {
+                let rec_view = s
+                    .recorder
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|rec| { rec.record_screenshot(&reply); rec.view() }));
+                if let Some(view) = rec_view {
+                    s.info.lock().await.recording = Some(view);
+                }
+            }
+        }
+        Ok(reply)
     }
 
-    /// Close one session; `reason` becomes its `disconnect_reason`.
+    /// Read the remote clipboard (returns `{"type":"clipboard","text":"..."}`).
+    pub async fn clipboard_get_for(&self, id: &str, actor: &AgentIdentity, now: Instant) -> Result<Value, ApiError> {
+        actor.can_clipboard()?;
+        let reply = self
+            .forward_for(id, json!({"type": "clipboard_get"}), CLIPBOARD_TIMEOUT, None, actor, now)
+            .await?;
+        if let Ok(s) = self.get(id).await {
+            let byte_len = reply.get("text").and_then(Value::as_str).map_or(0, str::len);
+            let rec_view = s
+                .recorder
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|rec| { rec.record_clipboard("get", byte_len); rec.view() }));
+            if let Some(view) = rec_view {
+                s.info.lock().await.recording = Some(view);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Write text to the remote clipboard.
+    pub async fn clipboard_set_for(
+        &self,
+        id: &str,
+        text: &str,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        actor.can_clipboard()?;
+        let reply = self
+            .forward_for(
+                id,
+                json!({"type": "clipboard_set", "text": text}),
+                CLIPBOARD_TIMEOUT,
+                None,
+                actor,
+                now,
+            )
+            .await?;
+        if let Ok(s) = self.get(id).await {
+            let rec_view = s
+                .recorder
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|rec| { rec.record_clipboard("set", text.len()); rec.view() }));
+            if let Some(view) = rec_view {
+                s.info.lock().await.recording = Some(view);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Execute a file transfer operation (`list`, `download`, `upload`, `mkdir`, `remove`).
+    pub async fn file_transfer_for(
+        &self,
+        id: &str,
+        req: FileTransferRequest,
+        actor: &AgentIdentity,
+        now: Instant,
+    ) -> Result<Value, ApiError> {
+        actor.can_file_transfer()?;
+        let path = req.remote_path.trim();
+        if path.contains('\0') {
+            return Err(ApiError::bad_request("remote_path contains a NUL byte"));
+        }
+        let max_bytes = self.cfg.max_file_transfer_bytes;
+        let (cmd, upload_bytes) = match req.action.as_str() {
+            "list" => (
+                json!({"type": "file_list", "path": path, "include_hidden": req.include_hidden}),
+                None,
+            ),
+            "download" => {
+                if path.is_empty() {
+                    return Err(ApiError::bad_request("remote_path is required for download"));
+                }
+                (json!({"type": "file_download", "path": path, "max_bytes": max_bytes}), None)
+            }
+            "upload" => {
+                if path.is_empty() {
+                    return Err(ApiError::bad_request("remote_path is required for upload"));
+                }
+                let b64 = req
+                    .content_base64
+                    .as_deref()
+                    .ok_or_else(|| ApiError::bad_request("content_base64 is required for upload"))?;
+                let decoded = STANDARD
+                    .decode(b64)
+                    .map_err(|e| ApiError::bad_request(format!("invalid content_base64: {e}")))?;
+                if decoded.len() > max_bytes {
+                    return Err(ApiError::bad_request(format!(
+                        "upload size {} bytes exceeds max_file_transfer_bytes ({max_bytes})",
+                        decoded.len()
+                    )));
+                }
+                (
+                    json!({"type": "file_upload", "path": path, "data_base64": b64}),
+                    Some(decoded.len()),
+                )
+            }
+            "mkdir" => {
+                if path.is_empty() {
+                    return Err(ApiError::bad_request("remote_path is required for mkdir"));
+                }
+                (json!({"type": "file_mkdir", "path": path}), None)
+            }
+            "remove" => {
+                if path.is_empty() {
+                    return Err(ApiError::bad_request("remote_path is required for remove"));
+                }
+                (json!({"type": "file_remove", "path": path}), None)
+            }
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "unknown file_transfer action \"{other}\"; allowed: list, download, upload, mkdir, remove"
+                )));
+            }
+        };
+
+        let reply = self
+            .forward_for(id, cmd, FILE_TRANSFER_TIMEOUT, None, actor, now)
+            .await?;
+
+        // Enforce download size limit on the gateway side as well.
+        let mut recorded_bytes = upload_bytes;
+        if req.action == "download" {
+            if let Some(b64) = reply.get("data_base64").and_then(Value::as_str) {
+                let decoded_len = STANDARD.decode(b64).map(|b| b.len()).unwrap_or(0);
+                if decoded_len > max_bytes {
+                    return Err(ApiError::bad_request(format!(
+                        "downloaded file ({decoded_len} bytes) exceeds max_file_transfer_bytes ({max_bytes})"
+                    )));
+                }
+                recorded_bytes = Some(decoded_len);
+            }
+        }
+
+        if let Ok(s) = self.get(id).await {
+            let rec_view = s
+                .recorder
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    g.as_mut().map(|rec| {
+                        rec.record_file_transfer(&req.action, path, recorded_bytes);
+                        rec.view()
+                    })
+                });
+            if let Some(view) = rec_view {
+                s.info.lock().await.recording = Some(view);
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Manually reconnect a session (terminates existing child, launches a fresh one, verifies state).
+    pub async fn reconnect_for(&self, id: &str, actor: &AgentIdentity, now: Instant) -> Result<Value, ApiError> {
+        let s = self.get_for(id, actor).await?;
+        {
+            let info = s.info.lock().await;
+            if info.expired.is_some() {
+                return Err(conflict(&info, "cannot reconnect an expired session"));
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        s.tx
+            .send(Cmd::Reconnect { reply: tx })
+            .await
+            .map_err(|_| ApiError::conflict(json!({"error": "session supervisor is not running", "state": "disconnected"})))?;
+        match tokio::time::timeout(RECONNECT_VERIFY_TIMEOUT + TERMINATE_WAIT, rx).await {
+            Ok(Ok(Ok(()))) => {
+                let mut info = s.info.lock().await;
+                info.lease.renew(now);
+                Ok(info.view(now))
+            }
+            Ok(Ok(Err(reason))) => {
+                let info = s.info.lock().await;
+                Err(conflict(&info, &reason))
+            }
+            _ => {
+                let info = s.info.lock().await;
+                Err(conflict(&info, "reconnect timed out"))
+            }
+        }
+    }
+
+    /// Start QA recording on a session.
+    pub async fn start_recording_for(&self, id: &str, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let s = self.get_for(id, actor).await?;
+        let meta = {
+            let info = s.info.lock().await;
+            RecordingMeta {
+                session_id: info.id.clone(),
+                target_id: info.target_id.clone(),
+                device: info.device.clone(),
+                server: info.server.clone(),
+                agent: info.owner_agent.clone(),
+            }
+        };
+        let view = {
+            let mut guard = s.recorder.lock().unwrap();
+            if let Some(rec) = guard.as_ref() {
+                if rec.is_active() {
+                    return Ok(rec.view());
+                }
+            }
+            let rec = SessionRecorder::start(&self.cfg.recordings_dir_path(), meta, self.cfg.record_video)
+                .map_err(ApiError::internal)?;
+            let v = rec.view();
+            *guard = Some(rec);
+            v
+        };
+        s.info.lock().await.recording = Some(view.clone());
+        Ok(view)
+    }
+
+    /// Stop QA recording on a session and finalize `report.html` + `manifest.json`.
+    pub async fn stop_recording_for(&self, id: &str, actor: &AgentIdentity, reason: &str) -> Result<Value, ApiError> {
+        let s = self.get_for(id, actor).await?;
+        let view = {
+            let mut guard = s.recorder.lock().unwrap();
+            let Some(rec) = guard.as_mut() else {
+                return Err(ApiError::bad_request("no recording exists for this session"));
+            };
+            rec.stop(reason);
+            rec.view()
+        };
+        s.info.lock().await.recording = Some(view.clone());
+        Ok(view)
+    }
+
+    /// Return current QA recording status for a session.
+    pub async fn recording_status_for(&self, id: &str, actor: &AgentIdentity) -> Result<Value, ApiError> {
+        let s = self.get_for(id, actor).await?;
+        let guard = s.recorder.lock().unwrap();
+        Ok(guard
+            .as_ref()
+            .map(SessionRecorder::view)
+            .unwrap_or_else(|| json!({ "active": false })))
+    }
+
+    pub async fn delete(&self, id: &str, now: Instant) -> Result<Value, ApiError> {
+        self.close_for(id, &AgentIdentity::Admin, now, "closed by DELETE").await
+    }
+
+    pub async fn delete_for(&self, id: &str, actor: &AgentIdentity, now: Instant) -> Result<Value, ApiError> {
+        self.close_for(id, actor, now, "closed by DELETE").await
+    }
+
     pub async fn close(&self, id: &str, now: Instant, reason: &str) -> Result<Value, ApiError> {
+        self.close_for(id, &AgentIdentity::Admin, now, reason).await
+    }
+
+    pub async fn close_for(&self, id: &str, actor: &AgentIdentity, now: Instant, reason: &str) -> Result<Value, ApiError> {
+        // Verify ownership before removing.
+        let _ = self.get_for(id, actor).await?;
         let session = self
             .sessions
             .lock()
@@ -443,22 +991,43 @@ impl Manager {
         Ok(view)
     }
 
-    /// `POST /kill`: close every session immediately.
     pub async fn kill_all(&self) -> usize {
-        self.close_all("closed by POST /kill").await
+        self.close_all_for(&AgentIdentity::Admin, "closed by POST /kill").await
     }
 
-    /// Close every session with `reason` as its `disconnect_reason`.
     pub async fn close_all(&self, reason: &str) -> usize {
-        let all: Vec<_> = std::mem::take(&mut *self.sessions.lock().await).into_values().collect();
-        let n = all.len();
-        let jobs: Vec<_> = all.iter().map(|s| self.terminate(s, reason, None)).collect();
+        self.close_all_for(&AgentIdentity::Admin, reason).await
+    }
+
+    /// Close all sessions permitted for `actor` (all sessions for Admin/`allow_kill_all`,
+    /// otherwise only sessions owned by `actor`).
+    pub async fn close_all_for(&self, actor: &AgentIdentity, reason: &str) -> usize {
+        let to_close: Vec<Arc<Session>> = if actor.can_kill_all_global() {
+            std::mem::take(&mut *self.sessions.lock().await).into_values().collect()
+        } else {
+            let mut map = self.sessions.lock().await;
+            let mut keep_ids = Vec::new();
+            let mut drop_sessions = Vec::new();
+            for (k, s) in map.iter() {
+                let owner = s.info.lock().await.owner_agent.clone();
+                if actor.can_access_session(owner.as_deref()).is_ok() {
+                    drop_sessions.push((k.clone(), s.clone()));
+                } else {
+                    keep_ids.push(k.clone());
+                }
+            }
+            for (k, _) in &drop_sessions {
+                map.remove(k);
+            }
+            drop_sessions.into_iter().map(|(_, s)| s).collect()
+        };
+        let n = to_close.len();
+        let jobs: Vec<_> = to_close.iter().map(|s| self.terminate(s, reason, None)).collect();
         futures_util::future::join_all(jobs).await;
         n
     }
 
-    /// Ask the supervisor to end the session. Returns once the child is gone (or the wait ran out).
-    async fn terminate(&self, session: &std::sync::Arc<Session>, reason: &str, expiry: Option<Expiry>) {
+    async fn terminate(&self, session: &Arc<Session>, reason: &str, expiry: Option<Expiry>) {
         let release_first = {
             let mut info = session.info.lock().await;
             if let Some(e) = expiry {
@@ -479,15 +1048,29 @@ impl Manager {
         if sent {
             let _ = tokio::time::timeout(TERMINATE_WAIT, rx).await;
         }
+        // Finalize any active QA recording so `report.html` is always written cleanly.
+        let rec_view = {
+            let mut guard = session.recorder.lock().unwrap();
+            if let Some(rec) = guard.as_mut() {
+                if rec.is_active() {
+                    rec.stop(reason);
+                }
+                Some(rec.view())
+            } else {
+                None
+            }
+        };
         let mut info = session.info.lock().await;
+        if let Some(rv) = rec_view {
+            info.recording = Some(rv);
+        }
         if info.state != ConnState::Disconnected {
             record_disconnect(&mut info, reason.to_string());
         }
     }
 
-    /// End every session whose lease has run out. Called by the reaper task.
     pub async fn reap_expired(&self, now: Instant) {
-        let due: Vec<(std::sync::Arc<Session>, Expiry)> = {
+        let due: Vec<(Arc<Session>, Expiry)> = {
             let sessions = self.sessions.lock().await;
             let mut due = Vec::new();
             for s in sessions.values() {
@@ -508,8 +1091,7 @@ impl Manager {
         }
     }
 
-    /// Periodically end expired sessions.
-    pub async fn reaper(self: std::sync::Arc<Self>) {
+    pub async fn reaper(self: Arc<Self>) {
         let interval = match self.cfg.idle_lease() {
             Some(idle) => (idle / 4).clamp(Duration::from_millis(50), Duration::from_millis(500)),
             None => Duration::from_secs(1),
@@ -547,13 +1129,10 @@ fn record_disconnect(info: &mut SessionInfo, reason: String) {
     }
 }
 
-/// Open the device store for one request (the files are created on this first use only).
 fn open_store(cfg: &Config) -> Result<devices::Store, DeviceError> {
     devices::Store::open(&cfg.devices_db_path(), &cfg.devices_key_path())
 }
 
-/// An unknown device is a 404; anything else about the store is a 500 (a bad value given for a
-/// device, a 400). The messages come from the store and never contain a password or key material.
 fn device_error(e: DeviceError) -> ApiError {
     match e {
         DeviceError::NotFound => ApiError::not_found("no such device"),
@@ -562,44 +1141,25 @@ fn device_error(e: DeviceError) -> ApiError {
     }
 }
 
-/// `stdin_pipe`: the child gets a stdin pipe that `send_password_on_stdin` writes to.
 async fn spawn_client(argv: &[String], stdin_pipe: bool) -> std::io::Result<Child> {
     let (program, args) = argv.split_first().expect("non-empty argv");
     Command::new(program)
         .args(args)
         .stdin(if stdin_pipe { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::null())
-        // Piped: `relay_stderr` forwards it to the log. Nothing here reads or logs the child's
-        // argv or environment (the password is in neither: see `create`).
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
 }
 
-/// Longest client stderr line kept, in bytes; the rest of a longer line is cut.
 const STDERR_LINE_CAP: usize = 8 * 1024;
 
-/// What the stderr reader of one session's client process has got.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ClientOutput {
-    /// One complete line of the client's stderr, without its newline.
     Line(String),
-    /// End of pipe: the child (and anything that inherited its stderr) has exited. `lines` is
-    /// how many were read.
     Closed { lines: usize },
 }
 
-/// Forward the client's stderr to the gateway's log, one `debug` line per line, tagged with the
-/// session id (`RUST_LOG=rd_mcp=debug` shows it). The client puts its wire log there
-/// ("[headless] Forwarding message to peer: ...").
-///
-/// The reader runs in its own task on a dedicated pipe reader, so nothing it does can stall the
-/// session manager or input forwarding: it never awaits the manager and, if the child is faster
-/// than the reader, the OS pipe applies back-pressure to the child alone. A line is logged as
-/// soon as its newline arrives. The task ends at end of pipe, i.e. when the child exits.
-///
-/// Only what the child writes is logged: never its argv or environment. The password is in
-/// neither: it reaches the child on stdin, and the client reports the source, not the value.
 pub(crate) fn relay_stderr(stderr: tokio::process::ChildStderr, session: &str) -> tokio::task::JoinHandle<()> {
     let session = session.to_string();
     read_client_stderr(stderr, move |out| match out {
@@ -608,7 +1168,6 @@ pub(crate) fn relay_stderr(stderr: tokio::process::ChildStderr, session: &str) -
     })
 }
 
-/// [`relay_stderr`] with the log sink as a parameter (the tests collect into a list).
 pub(crate) fn read_client_stderr(
     stderr: tokio::process::ChildStderr,
     mut emit: impl FnMut(ClientOutput) + Send + 'static,
@@ -629,7 +1188,7 @@ pub(crate) fn read_client_stderr(
                 }
             };
             if n == 0 {
-                break; // end of pipe: the child is gone
+                break;
             }
             let mut start = 0;
             while let Some(end) = buf[start..n].iter().position(|&b| b == b'\n').map(|i| start + i) {
@@ -640,7 +1199,6 @@ pub(crate) fn read_client_stderr(
             }
             append_capped(&mut line, &buf[start..n], &mut cut);
         }
-        // A last line without a newline.
         if !line.is_empty() {
             lines += 1;
             emit_line(&mut line, &mut cut, &mut emit);
@@ -649,12 +1207,7 @@ pub(crate) fn read_client_stderr(
     })
 }
 
-/// Emit the finished `line` (with `...[cut]` when it was cut) and reset both.
-fn emit_line(
-    line: &mut Vec<u8>,
-    cut: &mut bool,
-    emit: &mut impl FnMut(ClientOutput),
-) {
+fn emit_line(line: &mut Vec<u8>, cut: &mut bool, emit: &mut impl FnMut(ClientOutput)) {
     if line.is_empty() {
         return;
     }
@@ -666,15 +1219,12 @@ fn emit_line(
     *cut = false;
 }
 
-/// Add `bytes` to `line`, up to `STDERR_LINE_CAP`; `cut` is set when something was left out.
 fn append_capped(line: &mut Vec<u8>, bytes: &[u8], cut: &mut bool) {
     let kept = bytes.len().min(STDERR_LINE_CAP.saturating_sub(line.len()));
     line.extend_from_slice(&bytes[..kept]);
     *cut |= kept < bytes.len();
 }
 
-/// Write `<password>\n` to the child's stdin, then close the pipe. The buffer is zeroed after the
-/// write. A failed write (the client exited first) is reported without the content.
 fn send_password_on_stdin(child: &mut Child, password: &str) {
     let Some(mut stdin) = child.stdin.take() else { return };
     let mut buf = password.as_bytes().to_vec();
@@ -684,48 +1234,32 @@ fn send_password_on_stdin(child: &mut Child, password: &str) {
         if let Err(e) = stdin.write_all(&buf).await {
             warn!("could not hand the password to the client on stdin: {e}");
         }
-        // Dropping the handle closes the pipe: the client reads EOF after the line.
         drop(stdin);
         buf.fill(0);
     });
 }
 
-/// The client process of a session: a `Child` this gateway spawned, or the pid of a process that
-/// was already running when the gateway started.
 enum Owned {
     Child(Child),
-    /// `None` when the listening process could not be identified: the session is then only a record.
     Adopted(Option<AdoptedPid>),
+    None,
 }
 
 impl Owned {
-    fn pid(&self) -> Option<u32> {
-        match self {
-            Owned::Child(c) => c.id(),
-            Owned::Adopted(p) => p.as_ref().map(|p| p.pid),
-        }
-    }
-
-    /// Resolves with the exit description once the process is gone.
     async fn wait(&mut self) -> String {
         match self {
             Owned::Child(c) => match c.wait().await {
                 Ok(s) => format!("client process exited ({s})"),
                 Err(e) => format!("client process could not be reaped: {e}"),
             },
-            // Without a pid the process cannot be watched: never resolves, the session ends through
-            // DELETE, /kill or its lease.
-            Owned::Adopted(None) => std::future::pending().await,
-            Owned::Adopted(Some(p)) => {
-                // The sleep is tied to a deadline, so being cancelled by the `select!` is harmless.
-                loop {
-                    tokio::time::sleep_until(p.next_check).await;
-                    p.next_check = tokio::time::Instant::now() + EXIT_CHECK;
-                    if !p.running() {
-                        return "client process exited".to_string();
-                    }
+            Owned::Adopted(None) | Owned::None => std::future::pending().await,
+            Owned::Adopted(Some(p)) => loop {
+                tokio::time::sleep_until(p.next_check).await;
+                p.next_check = tokio::time::Instant::now() + EXIT_CHECK;
+                if !p.running() {
+                    return "client process exited".to_string();
                 }
-            }
+            },
         }
     }
 
@@ -736,17 +1270,15 @@ impl Owned {
             }
             Owned::Adopted(p) => {
                 if let Some(p) = p.as_ref().filter(|p| p.running()) {
-                    // SAFETY: `kill(2)` with SIGKILL on the pid of the adopted client, just checked
-                    // against its start time, so a reused pid is never signalled.
                     unsafe {
                         kill(p.pid as i32, SIGKILL);
                     }
                 }
             }
+            Owned::None => {}
         }
     }
 
-    /// Reap / wait for the process to be gone, at most `limit`.
     async fn wait_gone(&mut self, limit: Duration) {
         let wait = async {
             match self {
@@ -759,14 +1291,13 @@ impl Owned {
                         tokio::time::sleep(EXIT_CHECK).await;
                     }
                 }
+                Owned::None => {}
             }
         };
         let _ = tokio::time::timeout(limit, wait).await;
     }
 }
 
-/// A client process this gateway did not spawn, identified by pid plus its start time (field 22 of
-/// `/proc/<pid>/stat`): the start time tells a reused pid apart from the adopted process.
 struct AdoptedPid {
     pid: u32,
     start_time: u64,
@@ -775,22 +1306,23 @@ struct AdoptedPid {
 
 impl AdoptedPid {
     fn new(pid: u32) -> Option<Self> {
-        Some(AdoptedPid { pid, start_time: proc_start_time(pid)?, next_check: tokio::time::Instant::now() + EXIT_CHECK })
+        Some(AdoptedPid {
+            pid,
+            start_time: proc_start_time(pid)?,
+            next_check: tokio::time::Instant::now() + EXIT_CHECK,
+        })
     }
 
-    /// The adopted process is still the same, live process.
     fn running(&self) -> bool {
         proc_start_time(self.pid) == Some(self.start_time)
     }
 }
 
-/// Start time of a process from `/proc`, or `None` when it is gone (a zombie counts as gone).
-/// Linux only, like the mock.
+#[cfg(target_os = "linux")]
 fn proc_start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     let state = fields.next()?;
-    // Fields 4 … 21 come between the state (3) and the start time (22).
     for _ in 4..22 {
         fields.next()?;
     }
@@ -798,9 +1330,27 @@ fn proc_start_time(pid: u32) -> Option<u64> {
     (state != "Z").then_some(start)
 }
 
-/// Pid of the process listening on `127.0.0.1:port` (IPv4 loopback), found through the socket
-/// inode in `/proc/net/tcp` and the processes' open file descriptors. `None` when it cannot be
-/// determined (no listener, processes of other users, no `/proc`).
+#[cfg(not(target_os = "linux"))]
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "state=,lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.trim();
+    if line.is_empty() || line.starts_with('Z') {
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    line.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+#[cfg(target_os = "linux")]
 fn listener_pid(port: u16) -> Option<u32> {
     let local = format!("0100007F:{port:04X}");
     let tcp = std::fs::read_to_string("/proc/net/tcp").ok()?;
@@ -826,35 +1376,109 @@ fn listener_pid(port: u16) -> Option<u32> {
     None
 }
 
-/// Owns the client process and the client WebSocket for one session, until it is terminated or
-/// the process exits. Afterwards it only answers that the client is gone.
+#[cfg(not(target_os = "linux"))]
+fn listener_pid(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP@127.0.0.1:{port}"), "-sTCP:LISTEN", "-t"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().parse::<u32>().ok())
+}
+
+/// Snapshot of pre-disconnect peer state used to detect changes across reconnection.
+#[derive(Clone, Debug, PartialEq)]
+struct PeerSnapshot {
+    platform: Option<String>,
+    screen: Option<Value>,
+}
+
+impl PeerSnapshot {
+    fn from_status(status: Option<&Value>) -> Option<Self> {
+        let s = status?;
+        Some(PeerSnapshot {
+            platform: s.get("peer_platform").and_then(Value::as_str).map(str::to_string),
+            screen: s.get("screen").cloned().filter(|v| !v.is_null()),
+        })
+    }
+}
+
+/// Whether a disconnect reason represents a fatal authentication rejection that should not
+/// trigger automatic reconnection loops.
+fn is_fatal_auth_disconnect(reason: &str) -> bool {
+    reason.contains("Wrong Password") || reason.contains("Wrong 2FA")
+}
+
+/// Owns the client process and the client WebSocket for one session, including optional
+/// automatic reconnection with state verification and on-demand manual reconnect.
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
     mut owned: Owned,
-    info: std::sync::Arc<Mutex<SessionInfo>>,
-    ws_port: u16,
+    info: Arc<Mutex<SessionInfo>>,
+    recorder: Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    reconnect_spec: Option<ReconnectSpec>,
+    mut ws_port: u16,
     poll_connecting: Duration,
     poll_connected: Duration,
     mut rx: mpsc::Receiver<Cmd>,
 ) {
-    let pid = owned.pid();
     let mut ws: Option<Ws> = None;
     let mut next_poll = tokio::time::Instant::now();
+    let mut ever_connected = info.lock().await.state == ConnState::Connected;
+    let mut last_snapshot = PeerSnapshot::from_status(info.lock().await.last_status.as_ref());
+
     loop {
-        // Once the client reports `disconnected` there is nothing left to poll; we wait for the process.
-        let polling = info.lock().await.state != ConnState::Disconnected;
+        let state = info.lock().await.state;
+        let polling = !matches!(state, ConnState::Disconnected | ConnState::Reconnecting);
         tokio::select! {
             biased;
             reason = owned.wait() => {
                 let mut i = info.lock().await;
                 let id = i.id.clone();
+                let expired = i.expired.is_some();
+                let can_auto = reconnect_spec.as_ref().is_some_and(|s| s.auto_reconnect && s.max_attempts > 0)
+                    && ever_connected
+                    && !expired
+                    && !is_fatal_auth_disconnect(&reason);
+                ws.take();
+                owned = Owned::None;
+                if can_auto {
+                    info!(session = %id, reason = %reason, "client exited unexpectedly; starting auto-reconnect");
+                    i.status_error = Some(reason.clone());
+                    drop(i);
+                    if !run_auto_reconnect(
+                        &mut owned,
+                        &mut ws,
+                        &mut ws_port,
+                        &info,
+                        &recorder,
+                        reconnect_spec.as_ref().unwrap(),
+                        &mut last_snapshot,
+                        poll_connecting,
+                        &mut rx,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    next_poll = tokio::time::Instant::now() + poll_connected;
+                    continue;
+                }
                 if i.state != ConnState::Disconnected {
                     record_disconnect(&mut i, reason);
                 } else if i.disconnected_ms.is_none() {
                     i.disconnected_ms = Some(crate::timeutil::now_ms());
                 }
                 i.status_error = Some("client process exited".into());
-                info!(session = %id, ?pid, "client exited");
-                break;
+                info!(session = %id, pid = ?i.pid, "client exited");
+                if reconnect_spec.is_none() {
+                    break;
+                }
+                // Keep supervisor alive for manual `reconnect` until Terminate/drop.
             }
             cmd = rx.recv() => {
                 match cmd {
@@ -877,6 +1501,29 @@ async fn supervise(
                         let _ = reply.send(());
                         break;
                     }
+                    Some(Cmd::Reconnect { reply }) => {
+                        let Some(spec) = reconnect_spec.as_ref() else {
+                            let _ = reply.send(Err("adopted sessions cannot be reconnected (no credentials retained)".into()));
+                            continue;
+                        };
+                        let res = perform_single_reconnect(
+                            &mut owned,
+                            &mut ws,
+                            &mut ws_port,
+                            &info,
+                            &recorder,
+                            spec,
+                            &mut last_snapshot,
+                            poll_connecting,
+                            1,
+                        )
+                        .await;
+                        if res.is_ok() {
+                            ever_connected = true;
+                            next_poll = tokio::time::Instant::now() + poll_connected;
+                        }
+                        let _ = reply.send(res);
+                    }
                     Some(Cmd::Request { value, timeout, reply }) => {
                         let result = do_request(&mut ws, &info, ws_port, &value, timeout).await;
                         let _ = reply.send(result);
@@ -884,10 +1531,51 @@ async fn supervise(
                 }
             }
             _ = tokio::time::sleep_until(next_poll), if polling => {
-                poll_status(&mut ws, &info, ws_port).await;
-                let state = info.lock().await.state;
+                poll_status(&mut ws, &info, &recorder, ws_port).await;
+                let (new_state, reason_opt, expired, snap) = {
+                    let i = info.lock().await;
+                    (
+                        i.state,
+                        i.disconnect_reason.clone(),
+                        i.expired.is_some(),
+                        PeerSnapshot::from_status(i.last_status.as_ref()),
+                    )
+                };
+                if new_state == ConnState::Connected {
+                    ever_connected = true;
+                    if snap.is_some() {
+                        last_snapshot = snap;
+                    }
+                }
+                if new_state == ConnState::Disconnected {
+                    let reason = reason_opt.unwrap_or_default();
+                    let can_auto = reconnect_spec.as_ref().is_some_and(|s| s.auto_reconnect && s.max_attempts > 0)
+                        && ever_connected
+                        && !expired
+                        && !is_fatal_auth_disconnect(&reason);
+                    if can_auto {
+                        info!(reason = %reason, "client reported disconnected; starting auto-reconnect");
+                        if !run_auto_reconnect(
+                            &mut owned,
+                            &mut ws,
+                            &mut ws_port,
+                            &info,
+                            &recorder,
+                            reconnect_spec.as_ref().unwrap(),
+                            &mut last_snapshot,
+                            poll_connecting,
+                            &mut rx,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        next_poll = tokio::time::Instant::now() + poll_connected;
+                        continue;
+                    }
+                }
                 next_poll = tokio::time::Instant::now()
-                    + if state == ConnState::Connected { poll_connected } else { poll_connecting };
+                    + if new_state == ConnState::Connected { poll_connected } else { poll_connecting };
             }
         }
     }
@@ -897,18 +1585,218 @@ async fn supervise(
             Cmd::Request { reply, .. } => {
                 let _ = reply.send(Err(ClientError::NotRunning));
             }
+            Cmd::Reconnect { reply } => {
+                let _ = reply.send(Err("session is closed".into()));
+            }
             Cmd::Terminate { reply, .. } => {
                 let _ = reply.send(());
             }
         }
     }
-    // `owned` is dropped here; `kill_on_drop` covers a spawned child on every path that did not
-    // wait for it. An adopted client is not killed by the drop: it is only ended through DELETE,
-    // /kill or an expired lease, like every other session.
 }
 
-/// Send one request over the session's socket (connecting it first if needed). On any error the
-/// socket is dropped: a late reply is discarded and the request is not repeated.
+/// Execute automatic reconnection loop with exponential backoff and state verification.
+/// Returns `false` if a `Terminate` command (or channel close) ended the session while reconnecting.
+#[allow(clippy::too_many_arguments)]
+async fn run_auto_reconnect(
+    owned: &mut Owned,
+    ws: &mut Option<Ws>,
+    ws_port: &mut u16,
+    info: &Arc<Mutex<SessionInfo>>,
+    recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    spec: &ReconnectSpec,
+    last_snapshot: &mut Option<PeerSnapshot>,
+    poll_connecting: Duration,
+    rx: &mut mpsc::Receiver<Cmd>,
+) -> bool {
+    let mut last_err = String::new();
+    for attempt in 1..=spec.max_attempts {
+        {
+            let mut i = info.lock().await;
+            if i.expired.is_some() {
+                return true;
+            }
+            i.state = ConnState::Reconnecting;
+            i.reconnect_attempts = attempt;
+            i.disconnected_ms = None;
+        }
+        if let Ok(mut guard) = recorder.lock() {
+            if let Some(rec) = guard.as_mut() {
+                rec.record_reconnect(attempt, "attempting", None);
+            }
+        }
+
+        // Exponential backoff before attempt (attempt 1 waits `backoff_ms`).
+        let shift = (attempt - 1).min(10);
+        let delay_ms = spec.backoff_ms.saturating_mul(1u64 << shift).min(spec.max_backoff_ms);
+        let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                cmd = rx.recv() => {
+                    match cmd {
+                        None => {
+                            owned.kill();
+                            owned.wait_gone(TERMINATE_WAIT).await;
+                            return false;
+                        }
+                        Some(Cmd::Terminate { reason, reply, .. }) => {
+                            owned.kill();
+                            owned.wait_gone(TERMINATE_WAIT).await;
+                            record_disconnect(&mut *info.lock().await, reason);
+                            let _ = reply.send(());
+                            return false;
+                        }
+                        Some(Cmd::Request { reply, .. }) => {
+                            let _ = reply.send(Err(ClientError::Transport("session is reconnecting".into())));
+                        }
+                        Some(Cmd::Reconnect { reply }) => {
+                            let _ = reply.send(Err("reconnect already in progress".into()));
+                        }
+                    }
+                }
+            }
+        }
+
+        match perform_single_reconnect(
+            owned,
+            ws,
+            ws_port,
+            info,
+            recorder,
+            spec,
+            last_snapshot,
+            poll_connecting,
+            attempt,
+        )
+        .await
+        {
+            Ok(()) => return true,
+            Err(e) => {
+                warn!(attempt, max = spec.max_attempts, error = %e, "reconnect attempt failed");
+                last_err = e;
+            }
+        }
+    }
+    let mut i = info.lock().await;
+    record_disconnect(
+        &mut i,
+        format!("auto-reconnect failed after {} attempts: {last_err}", spec.max_attempts),
+    );
+    true
+}
+
+/// Kill any previous child, spawn a fresh client, wait until `connected`, and verify session state.
+#[allow(clippy::too_many_arguments)]
+async fn perform_single_reconnect(
+    owned: &mut Owned,
+    ws: &mut Option<Ws>,
+    ws_port: &mut u16,
+    info: &Arc<Mutex<SessionInfo>>,
+    recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    spec: &ReconnectSpec,
+    last_snapshot: &mut Option<PeerSnapshot>,
+    poll_connecting: Duration,
+    attempt: u32,
+) -> Result<(), String> {
+    let session_id = {
+        let mut i = info.lock().await;
+        i.state = ConnState::Reconnecting;
+        i.reconnect_attempts = attempt;
+        i.disconnect_reason = None;
+        i.disconnected_ms = None;
+        i.id.clone()
+    };
+    ws.take();
+    owned.kill();
+    owned.wait_gone(TERMINATE_WAIT).await;
+    *owned = Owned::None;
+
+    let (child, new_port) = spec.spawn_fresh(&session_id).await?;
+    let new_pid = child.id();
+    *owned = Owned::Child(child);
+    *ws_port = new_port;
+    info.lock().await.pid = new_pid;
+
+    let deadline = tokio::time::Instant::now() + RECONNECT_VERIFY_TIMEOUT;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("timed out waiting for reconnected client to become connected".into());
+        }
+        // Check if child exited early.
+        if let Owned::Child(c) = owned {
+            if let Ok(Some(status)) = c.try_wait() {
+                return Err(format!("reconnected client exited early ({status})"));
+            }
+        }
+        if let Ok(v) = do_request(ws, info, *ws_port, &json!({"type": "status"}), STATUS_TIMEOUT).await {
+            let state = v.get("state").and_then(Value::as_str).and_then(ConnState::from_client);
+            match state {
+                Some(ConnState::Connected) => {
+                    // State verification: verify target_id matches expected peer.
+                    let got_target = v.get("target_id").and_then(Value::as_str).unwrap_or_default();
+                    if got_target != spec.target_id {
+                        return Err(format!(
+                            "state verification failed: target_id mismatch (expected {}, got {got_target})",
+                            spec.target_id
+                        ));
+                    }
+                    let new_snap = PeerSnapshot::from_status(Some(&v));
+                    let changed = match (&*last_snapshot, &new_snap) {
+                        (Some(old), Some(new)) => old != new,
+                        _ => false,
+                    };
+                    if new_snap.is_some() {
+                        *last_snapshot = new_snap;
+                    }
+                    let now_ms = crate::timeutil::now_ms();
+                    let mut i = info.lock().await;
+                    i.last_status = Some(v);
+                    i.status_error = None;
+                    i.state = ConnState::Connected;
+                    i.disconnect_reason = None;
+                    i.disconnected_ms = None;
+                    i.reconnect_count += 1;
+                    i.reconnect_attempts = 0;
+                    i.reconnected_ms = Some(now_ms);
+                    i.verified_ms = Some(now_ms);
+                    i.state_changed_on_reconnect = Some(changed);
+                    info!(
+                        session = %i.id,
+                        pid = ?i.pid,
+                        reconnect_count = i.reconnect_count,
+                        state_changed = changed,
+                        "reconnected and verified state"
+                    );
+                    if let Ok(mut guard) = recorder.lock() {
+                        if let Some(rec) = guard.as_mut() {
+                            rec.record_reconnect(
+                                attempt,
+                                "verified",
+                                Some(if changed { "screen/platform changed" } else { "state unchanged" }),
+                            );
+                            i.recording = Some(rec.view());
+                        }
+                    }
+                    return Ok(());
+                }
+                Some(ConnState::Disconnected) => {
+                    let reason = v
+                        .get("disconnect_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("client reported disconnected");
+                    return Err(reason.to_string());
+                }
+                _ => {
+                    info.lock().await.last_status = Some(v);
+                }
+            }
+        }
+        tokio::time::sleep(poll_connecting).await;
+    }
+}
+
 async fn do_request(
     ws: &mut Option<Ws>,
     info: &Mutex<SessionInfo>,
@@ -930,12 +1818,17 @@ async fn do_request(
     result
 }
 
-async fn poll_status(ws: &mut Option<Ws>, info: &Mutex<SessionInfo>, ws_port: u16) {
+async fn poll_status(
+    ws: &mut Option<Ws>,
+    info: &Mutex<SessionInfo>,
+    recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    ws_port: u16,
+) {
     match do_request(ws, info, ws_port, &json!({"type": "status"}), STATUS_TIMEOUT).await {
         Ok(v) => {
             let mut i = info.lock().await;
             i.status_error = None;
-            apply_status(&mut i, v);
+            apply_status(&mut i, recorder, v);
         }
         Err(e) => {
             info.lock().await.status_error = Some(e.to_string());
@@ -943,9 +1836,11 @@ async fn poll_status(ws: &mut Option<Ws>, info: &Mutex<SessionInfo>, ws_port: u1
     }
 }
 
-/// Fold the client's `status` reply `v` into the record: it becomes `status` and, when it names a
-/// known state, `state` (a `disconnected` client ends the session's connection).
-fn apply_status(i: &mut SessionInfo, v: Value) {
+fn apply_status(
+    i: &mut SessionInfo,
+    recorder: &Arc<std::sync::Mutex<Option<SessionRecorder>>>,
+    v: Value,
+) {
     let reported = v.get("state").and_then(Value::as_str).and_then(ConnState::from_client);
     let was = i.state;
     i.last_status = Some(v.clone());
@@ -969,6 +1864,12 @@ fn apply_status(i: &mut SessionInfo, v: Value) {
     }
     if was != i.state {
         tracing::info!(session = %i.id, pid = ?i.pid, from = was.as_str(), to = i.state.as_str(), "state");
+        if let Ok(mut guard) = recorder.lock() {
+            if let Some(rec) = guard.as_mut() {
+                rec.record_state_change(was.as_str(), i.state.as_str(), i.disconnect_reason.as_deref());
+                i.recording = Some(rec.view());
+            }
+        }
     }
 }
 
@@ -978,7 +1879,6 @@ mod stderr_relay_tests {
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
 
-    /// Collects what the reader reports, as the gateway's log sink gets it.
     #[derive(Clone, Default)]
     struct Sink(Arc<Mutex<Vec<ClientOutput>>>);
 
@@ -1019,7 +1919,6 @@ mod stderr_relay_tests {
         let sink = Sink::default();
         let mut c = child("echo '[headless] Forwarding message to peer: Some(\"mouse mask=9 x=1 y=2\")' >&2; echo '[headless] key mode=0' >&2; echo 'on stdout'; echo 'no newline at end' >&2; sleep 0.5");
         let relay = sink.read(c.stderr.take().unwrap());
-        // Reported while the child is still alive: nothing is held back until it exits.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let early = sink.lines();
         finish(&mut c, relay).await;
@@ -1027,21 +1926,16 @@ mod stderr_relay_tests {
         assert_eq!(sink.take(), vec![
             ClientOutput::Line("[headless] Forwarding message to peer: Some(\"mouse mask=9 x=1 y=2\")".into()),
             ClientOutput::Line("[headless] key mode=0".into()),
-            // The last line has no newline; stdout is not the reader's.
             ClientOutput::Line("no newline at end".into()),
             ClientOutput::Closed { lines: 3 },
         ]);
     }
 
-    /// The reader is its own task on its own pipe: a child that floods stderr (800 lines here, four
-    /// times the 200-line burst of the brief) delays neither the work around it nor its own end.
     #[tokio::test]
     async fn a_verbose_child_does_not_delay_other_work() {
         let sink = Sink::default();
         let mut c = child("for i in $(seq 1 400); do echo \"[headless] Got $i bytes\" >&2; echo \"[headless] Forwarding message to peer: $i\" >&2; done");
         let relay = sink.read(c.stderr.take().unwrap());
-        // Stand-in for the session manager: 40 steps that each only need the runtime to be
-        // scheduled, i.e. what an input forward is for the reader.
         let start = std::time::Instant::now();
         for _ in 0..40 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -1055,14 +1949,10 @@ mod stderr_relay_tests {
         assert!(lines[0].ends_with("Got 1 bytes") && lines[799].ends_with("to peer: 400"), "{} / {}", lines[0], lines[799]);
     }
 
-    /// The password is in nothing the reader reports: the child's stderr never carries it (it
-    /// arrives on stdin) and the reader reads stderr alone, not argv or the environment.
     #[tokio::test]
     async fn the_password_never_reaches_the_log() {
         const PW: &str = "pw-SECRET-dummy-4451";
         let sink = Sink::default();
-        // As the real client: the password on stdin, reported by source only. The same secret is
-        // also put in argv and in the environment, which the reader must not look at either.
         let mut c = tokio::process::Command::new("sh")
             .args(["-c", "read -r pw; echo \"[headless] Password source: stdin\" >&2; echo \"[headless] secret_env_set=${DUMMY_SECRET:+yes}\" >&2; echo \"[headless] secret_argv_set=${0:+yes}\" >&2", PW])
             .env("DUMMY_SECRET", PW)
@@ -1083,7 +1973,6 @@ mod stderr_relay_tests {
         ]);
     }
 
-    /// A line longer than the cap is cut and reading resumes with the next one.
     #[tokio::test]
     async fn a_very_long_line_is_cut() {
         let sink = Sink::default();

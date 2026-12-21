@@ -9,9 +9,12 @@ pub mod devices;
 pub mod devices_tui;
 pub mod error;
 pub mod http;
+pub mod image_util;
 pub mod lease;
 pub mod mcp;
 pub mod manager;
+pub mod policy;
+pub mod recording;
 pub mod session;
 pub mod timeutil;
 
