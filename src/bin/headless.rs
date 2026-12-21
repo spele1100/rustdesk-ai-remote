@@ -15,11 +15,9 @@ use base::message_proto::{PointerDeviceEvent, TouchEvent};
 use hbb_common::{
     allow_err,
     config::{self, LocalConfig, Config},
-    futures::SinkExt,
     log,
     protobuf::{Message as _, EnumOrUnknown},
     rendezvous_proto::ConnType,
-    tcp,
     timeout,
     tokio,
     ResultType, Stream,
@@ -27,21 +25,30 @@ use hbb_common::{
 // hbb_common no longer re-exports the protobuf modules; they live in the base crate now.
 use base::message_proto::*;
 
-/// Write VP8 frames to an IVF file for ffmpeg decoding
-fn write_ivf(path: &str, frames: &[(Vec<u8>, i64)], width: i32, height: i32) -> std::io::Result<()> {
+/// Supported incoming video codecs for headless frame capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoCodec {
+    Vp9,
+    Vp8,
+    Av1,
+    H264,
+    H265,
+}
+
+/// Write VP8/VP9/AV1 frames to an IVF file for ffmpeg decoding.
+fn write_ivf(path: &str, fourcc: &[u8; 4], frames: &[(Vec<u8>, i64)], width: i32, height: i32) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(path)?;
-    // IVF header: 32 bytes
-    f.write_all(b"DKIF")?; // signature
-    f.write_all(&0u16.to_le_bytes())?; // version
-    f.write_all(&32u16.to_le_bytes())?; // header size
-    f.write_all(b"VP90")?; // fourcc for VP9
+    f.write_all(b"DKIF")?;
+    f.write_all(&0u16.to_le_bytes())?;
+    f.write_all(&32u16.to_le_bytes())?;
+    f.write_all(fourcc)?;
     f.write_all(&(width as u16).to_le_bytes())?;
     f.write_all(&(height as u16).to_le_bytes())?;
-    f.write_all(&30u32.to_le_bytes())?; // framerate denominator
-    f.write_all(&1u32.to_le_bytes())?; // framerate numerator
+    f.write_all(&30u32.to_le_bytes())?;
+    f.write_all(&1u32.to_le_bytes())?;
     f.write_all(&(frames.len() as u32).to_le_bytes())?;
-    f.write_all(&0u32.to_le_bytes())?; // unused
+    f.write_all(&0u32.to_le_bytes())?;
 
     for (data, pts) in frames {
         f.write_all(&((data.len()) as u32).to_le_bytes())?;
@@ -49,6 +56,31 @@ fn write_ivf(path: &str, frames: &[(Vec<u8>, i64)], width: i32, height: i32) -> 
         f.write_all(data)?;
     }
     Ok(())
+}
+
+/// Write raw Annex-B frames (H.264 / H.265) to an elementary stream file for ffmpeg decoding.
+fn write_annexb(path: &str, frames: &[(Vec<u8>, i64)]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    for (data, _) in frames {
+        f.write_all(data)?;
+    }
+    Ok(())
+}
+
+/// Structured auth payload accepted via `--auth-json-stdin` (zeroed after reading).
+#[derive(Default, serde::Deserialize)]
+struct StdinAuthPayload {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    os_username: String,
+    #[serde(default)]
+    os_password: String,
+    #[serde(default)]
+    totp: String,
+    #[serde(default)]
+    access_token: String,
 }
 
 fn main() {
@@ -64,7 +96,8 @@ fn main() {
         .about("Headless RustDesk client for AI remote control")
         .arg(clap::Arg::new("id").long("id").required(true).help("Remote peer ID"))
         .arg(clap::Arg::new("password").long("password").short('P').help("Remote password"))
-        .arg(clap::Arg::new("password-stdin").long("password-stdin").action(clap::ArgAction::SetTrue).conflicts_with("password").help("Read the password from stdin (one line) instead of the command line"))
+        .arg(clap::Arg::new("password-stdin").long("password-stdin").action(clap::ArgAction::SetTrue).conflicts_with_all(["password", "auth-json-stdin"]).help("Read the password from stdin (one line) instead of the command line"))
+        .arg(clap::Arg::new("auth-json-stdin").long("auth-json-stdin").action(clap::ArgAction::SetTrue).conflicts_with_all(["password", "password-stdin"]).help("Read JSON auth object {password,os_username,os_password,totp,access_token} from stdin (one line)"))
         .arg(clap::Arg::new("key").long("key").short('k').default_value(""))
         .arg(clap::Arg::new("ws-port").long("ws-port").default_value("8080"))
         .arg(clap::Arg::new("ws-bind").long("ws-bind").default_value("127.0.0.1").help("WebSocket API bind address (default 127.0.0.1; 0.0.0.0 = all interfaces, no auth)"))
@@ -76,12 +109,13 @@ fn main() {
 
     let id = matches.get_one::<String>("id").unwrap();
     let password_from_stdin = matches.get_flag("password-stdin");
+    let auth_json_from_stdin = matches.get_flag("auth-json-stdin");
     let mut password = matches.get_one::<String>("password").cloned().unwrap_or_default();
     let ws_port: u16 = matches.get_one::<String>("ws-port").unwrap().parse().unwrap_or(8080);
     let key = matches.get_one::<String>("key").cloned().unwrap_or_default();
     let ws_bind = matches.get_one::<String>("ws-bind").cloned().unwrap_or_else(|| "127.0.0.1".to_owned());
     let server = matches.get_one::<String>("server").cloned().unwrap_or_default();
-    let token = LocalConfig::get_option("access_token");
+    let mut token = LocalConfig::get_option("access_token");
 
     if !server.is_empty() {
         Config::set_option("custom-rendezvous-server".to_owned(), server.clone());
@@ -106,15 +140,64 @@ fn main() {
             ws_bridge::start_ws_server(bridge_for_ws, &ws_bind, ws_port).await;
         });
 
-        // The password is first needed to build the session handler. Read it from stdin here,
-        // after the WebSocket API is up, so `status` answers while the read waits.
-        if password_from_stdin {
+        let mut os_username = String::new();
+        let mut os_password = String::new();
+        let mut totp_code = String::new();
+        if auth_json_from_stdin {
+            let line = tokio::task::spawn_blocking(read_password_from_stdin).await.unwrap_or_default();
+            if let Ok(payload) = serde_json::from_str::<StdinAuthPayload>(&line) {
+                password = payload.password;
+                os_username = payload.os_username;
+                os_password = payload.os_password;
+                totp_code = payload.totp;
+                if !payload.access_token.is_empty() {
+                    token = payload.access_token;
+                }
+            }
+        } else if password_from_stdin {
             password = tokio::task::spawn_blocking(read_password_from_stdin).await.unwrap_or_default();
         }
-        log::info!("[headless] Password source: {}", if password_from_stdin { "stdin" } else if password.is_empty() { "none" } else { "command line" });
+        log::info!(
+            "[headless] Password source: {}",
+            if auth_json_from_stdin { "auth-json-stdin" } else if password_from_stdin { "stdin" } else if password.is_empty() { "none" } else { "command line" }
+        );
+
+        // Spawn dedicated file-transfer worker (opens on-demand ConnType::FILE_TRANSFER streams
+        // using the same peer credentials when file_list/download/upload/mkdir/remove is requested).
+        let file_rx = bridge.take_file_op_requests();
+        {
+            let ft_id = id.clone();
+            let ft_key = key.clone();
+            let ft_token = token.clone();
+            let ft_password = password.clone();
+            let ft_bridge = bridge.clone();
+            tokio::spawn(async move {
+                run_file_transfer_worker(file_rx, ft_id, ft_key, ft_token, ft_password, ft_bridge).await;
+            });
+        }
+
+        // Spawn dedicated terminal worker (opens ConnType::TERMINAL PTY streams on demand).
+        let term_rx = bridge.take_terminal_op_requests();
+        {
+            let t_id = id.clone();
+            let t_key = key.clone();
+            let t_token = token.clone();
+            let t_password = password.clone();
+            let t_bridge = bridge.clone();
+            tokio::spawn(async move {
+                run_terminal_worker(term_rx, t_id, t_key, t_token, t_password, t_bridge).await;
+            });
+        }
 
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
-        let handler = HeadlessSession::new(id, &password, sender, bridge.clone());
+        let handler = HeadlessSession::with_os_credentials(
+            id,
+            &password,
+            &os_username,
+            &os_password,
+            sender,
+            bridge.clone(),
+        );
 
         match Client::start(id, &key, &token, ConnType::DEFAULT_CONN, handler.clone()).await {
             Err(err) => {
@@ -129,12 +212,14 @@ fn main() {
 
                 let mut authenticated = false;
                 let mut waiting_for_accept = false;
+                let mut totp_sent = false;
                 let mut screen_w: i32 = 0;
                 let mut screen_h: i32 = 0;
                 // Frames since the newest keyframe (that keyframe first): a whole GOP is
                 // needed to decode its last frame.
-                let mut vp8_buffer: Vec<(Vec<u8>, i64)> = Vec::new();
-                // When the newest frame in `vp8_buffer` was received.
+                let mut frame_buffer: Vec<(Vec<u8>, i64)> = Vec::new();
+                let mut frame_codec = VideoCodec::Vp9;
+                // When the newest frame in `frame_buffer` was received.
                 let mut last_frame_at: Option<std::time::Instant> = None;
                 // Set while waiting for the keyframe asked for with a refresh.
                 let mut keyframe_requested = false;
@@ -165,9 +250,33 @@ fn main() {
                                                 log::info!("[headless] Got hash challenge, authenticating...");
                                                 handler.handle_hash(&password, hash, &mut Default::default(), &mut stream).await;
                                             }
+                                            Some(message::Union::Auth2fa(_)) => {
+                                                if !totp_code.is_empty() {
+                                                    log::info!("[headless] Sending 2FA TOTP code...");
+                                                    let mut msg = Message::new();
+                                                    msg.set_auth_2fa(Auth2FA {
+                                                        code: totp_code.clone(),
+                                                        ..Default::default()
+                                                    });
+                                                    allow_err!(stream.send(&msg).await);
+                                                } else {
+                                                    log::error!("[headless] Peer requested 2FA code, but none was provided");
+                                                }
+                                            }
                                             Some(message::Union::LoginResponse(lr)) => {
                                                 match lr.union {
                                                     Some(login_response::Union::Error(err)) => {
+                                                        if err == client::REQUIRE_2FA && !totp_code.is_empty() && !totp_sent {
+                                                            totp_sent = true;
+                                                            log::info!("[headless] Peer requested 2FA; sending TOTP code...");
+                                                            let mut msg = Message::new();
+                                                            msg.set_auth_2fa(Auth2FA {
+                                                                code: totp_code.clone(),
+                                                                ..Default::default()
+                                                            });
+                                                            allow_err!(stream.send(&msg).await);
+                                                            continue;
+                                                        }
                                                         log::error!("[headless] Login error: {}", err);
                                                         let keep_going = handler.handle_login_error(&err);
                                                         if !keep_going {
@@ -193,7 +302,7 @@ fn main() {
                                                         log::info!("[headless] Authenticated! {}x{}", w, h);
                                                         authenticated = true;
                                                         // Frames received before login completed are not kept.
-                                                        vp8_buffer.clear();
+                                                        frame_buffer.clear();
                                                         keyframe_requested = false;
                                                         // Request video refresh to start receiving frames
                                                         let refresh_msg = client::LoginConfigHandler::refresh();
@@ -214,46 +323,70 @@ fn main() {
                                             Some(message::Union::TestDelay(t)) => {
                                                 handler.handle_test_delay(t, &mut stream).await;
                                             }
+                                            Some(message::Union::Clipboard(cb)) => {
+                                                if authenticated {
+                                                    apply_incoming_clipboard(&cb, &bridge);
+                                                }
+                                            }
+                                            Some(message::Union::MultiClipboards(mcb)) => {
+                                                if authenticated {
+                                                    for cb in &mcb.clipboards {
+                                                        apply_incoming_clipboard(cb, &bridge);
+                                                    }
+                                                }
+                                            }
                                             Some(message::Union::Misc(misc)) => {
                                                 if authenticated {
-                                                    log::debug!("[headless] misc message received");
+                                                    if let Some(misc::Union::SwitchDisplay(sd)) = misc.union {
+                                                        screen_w = sd.width;
+                                                        screen_h = sd.height;
+                                                        bridge.set_active_display(sd.display);
+                                                        if sd.display >= 0 {
+                                                            bridge.update_screen_size(sd.display as usize, sd.width, sd.height);
+                                                        }
+                                                        frame_buffer.clear();
+                                                        log::info!("[headless] Display switched to {} ({}x{})", sd.display, sd.width, sd.height);
+                                                    }
                                                 }
                                             }
                                             Some(message::Union::VideoFrame(vf)) => {
-                                                log::info!("[headless] *** GOT VIDEO FRAME *** vp8s={} vp9s={} h264s={} h265s={} av1s={} rgb={:?} yuv={:?} display={}",
-                                                    vf.vp8s().frames.len(), vf.vp9s().frames.len(),
-                                                    vf.h264s().frames.len(), vf.h265s().frames.len(),
-                                                    vf.av1s().frames.len(), vf.has_rgb(), vf.has_yuv(),
-                                                    vf.display);
                                                 if authenticated {
-                                                    // Capture VP9 frames (server sends VP9)
-                                                    let vp9s = vf.vp9s();
-                                                    if !vp9s.frames.is_empty() {
+                                                    let incoming: Option<(VideoCodec, &[EncodedVideoFrame])> = if !vf.vp9s().frames.is_empty() {
+                                                        Some((VideoCodec::Vp9, &vf.vp9s().frames))
+                                                    } else if !vf.vp8s().frames.is_empty() {
+                                                        Some((VideoCodec::Vp8, &vf.vp8s().frames))
+                                                    } else if !vf.h264s().frames.is_empty() {
+                                                        Some((VideoCodec::H264, &vf.h264s().frames))
+                                                    } else if !vf.h265s().frames.is_empty() {
+                                                        Some((VideoCodec::H265, &vf.h265s().frames))
+                                                    } else if !vf.av1s().frames.is_empty() {
+                                                        Some((VideoCodec::Av1, &vf.av1s().frames))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some((codec, frames)) = incoming {
+                                                        if codec != frame_codec {
+                                                            frame_buffer.clear();
+                                                            frame_codec = codec;
+                                                        }
                                                         bridge.note_frame_batch(screen_w, screen_h);
-                                                        for frame in vp9s.frames.iter() {
+                                                        for frame in frames.iter() {
                                                             if frame.key {
-                                                                // A new GOP starts: everything before it is no longer needed.
-                                                                vp8_buffer.clear();
+                                                                frame_buffer.clear();
                                                                 keyframe_requested = false;
                                                             }
-                                                            vp8_buffer.push((frame.data.to_vec(), frame.pts));
+                                                            frame_buffer.push((frame.data.to_vec(), frame.pts));
                                                         }
                                                         last_frame_at = Some(std::time::Instant::now());
-                                                        // The server never sends a second keyframe on its own (its encoder
-                                                        // has automatic keyframes disabled), so a GOP would grow for the
-                                                        // whole session. Past MAX_GOP_FRAMES ask for a new one: the server
-                                                        // restarts its encoder, whose first frame is a keyframe.
-                                                        if vp8_buffer.len() > MAX_GOP_FRAMES && !keyframe_requested {
-                                                            log::info!("[headless] {} frames since the last keyframe: requesting a new one", vp8_buffer.len());
+                                                        if frame_buffer.len() > MAX_GOP_FRAMES && !keyframe_requested {
+                                                            log::info!("[headless] {} frames since the last keyframe: requesting a new one", frame_buffer.len());
                                                             keyframe_requested = true;
                                                             allow_err!(stream.send(&client::LoginConfigHandler::refresh()).await);
                                                         }
                                                     }
-                                                    // The frames are decoded when a `screenshot` asks for it, see
-                                                    // `decode_rx` below: decoding a GOP is far too slow to do per batch.
                                                 }
                                             }
-                                            Some(msg) => {
+                                            Some(_msg) => {
                                                 if authenticated {
                                                     // Log which message type field number
                                                     log::info!("[headless] unhandled message, union is some");
@@ -288,14 +421,15 @@ fn main() {
                         req = decode_rx.recv() => {
                             // `screenshot`: decode the newest frame now.
                             if let Some(reply) = req {
-                                let frames = vp8_buffer.clone();
+                                let frames = frame_buffer.clone();
+                                let codec = frame_codec;
                                 let out_path = ws_bridge::frame_png_path();
                                 let at = last_frame_at;
                                 let bridge = bridge_for_decode.clone();
                                 tokio::task::spawn_blocking(move || {
                                     let res = match at {
                                         None => Err("No frame yet".to_owned()),
-                                        Some(frame_at) => decode_latest_frame(&frames, screen_w, screen_h, &out_path)
+                                        Some(frame_at) => decode_latest_frame(codec, &frames, screen_w, screen_h, &out_path)
                                             .map_err(|e| e.to_string())
                                             .and_then(|written| {
                                                 if written { Ok(frame_at) } else { Err("No frame yet".to_owned()) }
@@ -358,6 +492,522 @@ fn main() {
     common::global_clean();
 }
 
+/// Apply incoming `Clipboard` protobuf (supports both UTF-8 text and PNG image clipboard).
+fn apply_incoming_clipboard(cb: &Clipboard, bridge: &ws_bridge::WsBridge) {
+    use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
+    let bytes: Vec<u8> = if cb.compress {
+        hbb_common::compress::decompress(&cb.content)
+    } else {
+        cb.content.to_vec()
+    };
+    match cb.format.enum_value() {
+        Ok(ClipboardFormat::Text) => {
+            if let Ok(text) = String::from_utf8(bytes) {
+                bridge.set_clipboard_text(text);
+            }
+        }
+        Ok(ClipboardFormat::ImagePng) => {
+            bridge.set_clipboard_image_b64(Some(STANDARD.encode(&bytes)));
+        }
+        _ => {}
+    }
+}
+
+/// Terminal worker: handles `TerminalOp`s over an on-demand `ConnType::TERMINAL` PTY connection.
+async fn run_terminal_worker(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ws_bridge::TerminalOpRequest>,
+    id: String,
+    key: String,
+    token: String,
+    password: String,
+    bridge: Arc<ws_bridge::WsBridge>,
+) {
+    let mut active_stream: Option<Stream> = None;
+    let mut terminal_open = false;
+
+    while let Some(req) = rx.recv().await {
+        let resp = match req.op {
+            ws_bridge::TerminalOp::Close => {
+                if let Some(mut s) = active_stream.take() {
+                    let mut action = TerminalAction::new();
+                    action.set_close(CloseTerminal { terminal_id: 1, ..Default::default() });
+                    let mut msg = Message::new();
+                    msg.set_terminal_action(action);
+                    let _ = s.send(&msg).await;
+                }
+                terminal_open = false;
+                serde_json::json!({"type": "ok"})
+            }
+            ws_bridge::TerminalOp::Open { rows, cols } => {
+                match ensure_terminal_stream(&mut active_stream, &mut terminal_open, rows, cols, &id, &key, &token, &password, bridge.clone()).await {
+                    Ok(()) => serde_json::json!({"type": "ok", "terminal_id": 1, "rows": rows, "cols": cols}),
+                    Err(e) => serde_json::json!({"type": "error", "message": e}),
+                }
+            }
+            ws_bridge::TerminalOp::Write { data } => {
+                if let Err(e) = ensure_terminal_stream(&mut active_stream, &mut terminal_open, 24, 80, &id, &key, &token, &password, bridge.clone()).await {
+                    serde_json::json!({"type": "error", "message": e})
+                } else if let Some(s) = active_stream.as_mut() {
+                    let mut td = TerminalData::new();
+                    td.terminal_id = 1;
+                    td.data = data.into_bytes().into();
+                    let mut action = TerminalAction::new();
+                    action.set_data(td);
+                    let mut msg = Message::new();
+                    msg.set_terminal_action(action);
+                    match s.send(&msg).await {
+                        Ok(()) => serde_json::json!({"type": "ok"}),
+                        Err(e) => {
+                            active_stream = None;
+                            terminal_open = false;
+                            serde_json::json!({"type": "error", "message": format!("terminal write failed: {e}")})
+                        }
+                    }
+                } else {
+                    serde_json::json!({"type": "error", "message": "terminal not open"})
+                }
+            }
+            ws_bridge::TerminalOp::Read { timeout_ms } => {
+                if let Some(s) = active_stream.as_mut() {
+                    let out = read_terminal_output(s, timeout_ms, None).await;
+                    serde_json::json!({"type": "terminal_output", "output": out})
+                } else {
+                    serde_json::json!({"type": "error", "message": "terminal not open"})
+                }
+            }
+            ws_bridge::TerminalOp::Exec { command, timeout_ms } => {
+                if let Err(e) = ensure_terminal_stream(&mut active_stream, &mut terminal_open, 24, 120, &id, &key, &token, &password, bridge.clone()).await {
+                    serde_json::json!({"type": "error", "message": e})
+                } else if let Some(s) = active_stream.as_mut() {
+                    let marker = format!("__RDMCP_DONE_{}__", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+                    let wrapped = format!("{command}; echo {marker}:$?\n");
+                    let mut td = TerminalData::new();
+                    td.terminal_id = 1;
+                    td.data = wrapped.into_bytes().into();
+                    let mut action = TerminalAction::new();
+                    action.set_data(td);
+                    let mut msg = Message::new();
+                    msg.set_terminal_action(action);
+                    if let Err(e) = s.send(&msg).await {
+                        active_stream = None;
+                        terminal_open = false;
+                        serde_json::json!({"type": "error", "message": format!("terminal exec send failed: {e}")})
+                    } else {
+                        let out = read_terminal_output(s, timeout_ms, Some(&marker)).await;
+                        let mut exit_code: Option<i32> = None;
+                        let mut cleaned = String::new();
+                        for line in out.lines() {
+                            if let Some(pos) = line.find(&format!("{marker}:")) {
+                                let code_str = &line[pos + marker.len() + 1..];
+                                exit_code = code_str.trim().parse::<i32>().ok();
+                                continue;
+                            }
+                            if line.contains(&marker) {
+                                continue;
+                            }
+                            cleaned.push_str(line);
+                            cleaned.push('\n');
+                        }
+                        serde_json::json!({
+                            "type": "terminal_exec",
+                            "output": cleaned,
+                            "exit_code": exit_code,
+                        })
+                    }
+                } else {
+                    serde_json::json!({"type": "error", "message": "terminal not open"})
+                }
+            }
+        };
+        let _ = req.reply.send(resp);
+    }
+}
+
+async fn ensure_terminal_stream(
+    slot: &mut Option<Stream>,
+    is_open: &mut bool,
+    rows: i32,
+    cols: i32,
+    id: &str,
+    key: &str,
+    token: &str,
+    password: &str,
+    bridge: Arc<ws_bridge::WsBridge>,
+) -> Result<(), String> {
+    if slot.is_some() && *is_open {
+        return Ok(());
+    }
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
+    let handler = HeadlessSession::new(id, password, sender, bridge);
+    handler.get_lch().write().unwrap().initialize(
+        id.to_owned(),
+        ConnType::TERMINAL,
+        None,
+        false,
+        None,
+        None,
+        None,
+        "",
+    );
+    let mut stream = Client::start(id, key, token, ConnType::TERMINAL, handler.clone())
+        .await
+        .map_err(|e| format!("terminal connect failed: {e}"))?
+        .0
+        .0;
+
+    let mut authed = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !authed && tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            res = timeout(5_000, stream.next()) => match res {
+                Ok(Some(Ok(bytes))) => {
+                    if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                        match m.union {
+                            Some(message::Union::Hash(hash)) => {
+                                handler.handle_hash(password, hash, &mut Default::default(), &mut stream).await;
+                            }
+                            Some(message::Union::LoginResponse(lr)) => match lr.union {
+                                Some(login_response::Union::PeerInfo(_)) => authed = true,
+                                Some(login_response::Union::Error(e)) => return Err(format!("terminal login failed: {e}")),
+                                _ => {}
+                            },
+                            Some(message::Union::TestDelay(t)) => {
+                                handler.handle_test_delay(t, &mut stream).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => return Err("terminal auth stream closed".into()),
+            },
+            data = receiver.recv() => {
+                if let Some(client::Data::Login((u, p, pass, rem))) = data {
+                    handler.handle_login_from_ui(u, p, pass, rem, &mut Default::default(), &mut stream).await;
+                }
+            }
+        }
+    }
+    if !authed {
+        return Err("terminal auth timed out".into());
+    }
+
+    let mut action = TerminalAction::new();
+    action.set_open(OpenTerminal {
+        terminal_id: 1,
+        rows: rows.max(1) as u32,
+        cols: cols.max(1) as u32,
+        ..Default::default()
+    });
+    let mut msg = Message::new();
+    msg.set_terminal_action(action);
+    stream.send(&msg).await.map_err(|e| format!("terminal open failed: {e}"))?;
+    *slot = Some(stream);
+    *is_open = true;
+    Ok(())
+}
+
+async fn read_terminal_output(stream: &mut Stream, timeout_ms: u64, stop_marker: Option<&str>) -> String {
+    let mut out = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(100));
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait_ms = rem.as_millis().min(500) as u64;
+        if wait_ms == 0 {
+            break;
+        }
+        match timeout(wait_ms, stream.next()).await {
+            Ok(Some(Ok(bytes))) => {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::TerminalResponse(tr)) = m.union {
+                        match tr.union {
+                            Some(terminal_response::Union::Data(td)) => {
+                                let raw: Vec<u8> = if td.compressed {
+                                    hbb_common::compress::decompress(&td.data)
+                                } else {
+                                    td.data.to_vec()
+                                };
+                                out.push_str(&String::from_utf8_lossy(&raw));
+                                if let Some(marker) = stop_marker {
+                                    if out.contains(&format!("{marker}:")) {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(terminal_response::Union::Error(e)) => {
+                                out.push_str(&format!("\n[terminal error] {}\n", e.message));
+                                break;
+                            }
+                            Some(terminal_response::Union::Closed(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {
+                if stop_marker.is_none() && !out.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// File-transfer worker: handles `FileOpRequest`s over an on-demand `ConnType::FILE_TRANSFER`
+/// RustDesk session (RustDesk peers only process `FileAction` on `FILE_TRANSFER` connections).
+async fn run_file_transfer_worker(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ws_bridge::FileOpRequest>,
+    id: String,
+    key: String,
+    token: String,
+    password: String,
+    bridge: Arc<ws_bridge::WsBridge>,
+) {
+    let mut job_seq: i32 = 1;
+    while let Some(req) = rx.recv().await {
+        job_seq = job_seq.wrapping_add(1).max(1);
+        let resp = execute_file_op(req.op, job_seq, &id, &key, &token, &password, bridge.clone()).await;
+        let _ = req.reply.send(resp);
+    }
+}
+
+async fn execute_file_op(
+    op: ws_bridge::FileOp,
+    job_id: i32,
+    id: &str,
+    key: &str,
+    token: &str,
+    password: &str,
+    bridge: Arc<ws_bridge::WsBridge>,
+) -> serde_json::Value {
+    use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<client::Data>();
+    let handler = HeadlessSession::new(id, password, sender, bridge);
+    handler.get_lch().write().unwrap().initialize(
+        id.to_owned(),
+        ConnType::FILE_TRANSFER,
+        None,
+        false,
+        None,
+        None,
+        None,
+        "",
+    );
+
+    let mut stream = match Client::start(id, key, token, ConnType::FILE_TRANSFER, handler.clone()).await {
+        Ok(((stream, _, _, _, _), _)) => stream,
+        Err(e) => return serde_json::json!({"type": "error", "message": format!("File transfer connect failed: {e}")}),
+    };
+
+    // Authenticate the FILE_TRANSFER stream.
+    let mut authed = false;
+    let auth_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !authed && tokio::time::Instant::now() < auth_deadline {
+        tokio::select! {
+            res = timeout(5_000, stream.next()) => {
+                match res {
+                    Ok(Some(Ok(bytes))) => {
+                        if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                            match msg_in.union {
+                                Some(message::Union::Hash(hash)) => {
+                                    handler.handle_hash(password, hash, &mut Default::default(), &mut stream).await;
+                                }
+                                Some(message::Union::LoginResponse(lr)) => match lr.union {
+                                    Some(login_response::Union::PeerInfo(_)) => authed = true,
+                                    Some(login_response::Union::Error(e)) => {
+                                        return serde_json::json!({"type": "error", "message": format!("File transfer login failed: {e}")});
+                                    }
+                                    _ => {}
+                                },
+                                Some(message::Union::TestDelay(t)) => {
+                                    handler.handle_test_delay(t, &mut stream).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => return serde_json::json!({"type": "error", "message": "File transfer auth stream closed"}),
+                }
+            }
+            data = receiver.recv() => {
+                if let Some(client::Data::Login((os_user, os_pass, pass, remember))) = data {
+                    handler.handle_login_from_ui(os_user, os_pass, pass, remember, &mut Default::default(), &mut stream).await;
+                }
+            }
+        }
+    }
+    if !authed {
+        return serde_json::json!({"type": "error", "message": "File transfer auth timed out"});
+    }
+
+    // Send the requested FileAction and collect FileResponse.
+    match op {
+        ws_bridge::FileOp::List { path, include_hidden } => {
+            let mut msg = Message::new();
+            let mut fa = FileAction::new();
+            fa.set_read_dir(ReadDir { path: path.clone(), include_hidden, ..Default::default() });
+            msg.set_file_action(fa);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("send failed: {e}")});
+            }
+            while let Ok(Some(Ok(bytes))) = timeout(15_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Dir(fd)) => {
+                                let entries: Vec<serde_json::Value> = fd.entries.iter().map(|e| {
+                                    serde_json::json!({
+                                        "name": e.name,
+                                        "is_dir": e.entry_type.enum_value() == Ok(FileType::Dir),
+                                        "size": e.size,
+                                        "modified_time": e.modified_time,
+                                    })
+                                }).collect();
+                                return serde_json::json!({"type": "file_list", "path": fd.path, "entries": entries});
+                            }
+                            Some(file_response::Union::Error(e)) => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "error", "message": "Timed out waiting for directory listing"})
+        }
+        ws_bridge::FileOp::Download { path, max_bytes } => {
+            // RustDesk protocol: `FileAction::Send` asks the remote peer to send the file to us.
+            let msg = base::fs::new_send(job_id, base::fs::JobType::Generic, path.clone(), 0, true);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("send failed: {e}")});
+            }
+            let mut data: Vec<u8> = Vec::new();
+            while let Ok(Some(Ok(bytes))) = timeout(20_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Block(b)) if b.id == job_id => {
+                                let chunk: Vec<u8> = if b.compressed {
+                                    hbb_common::compress::decompress(&b.data)
+                                } else {
+                                    b.data.to_vec()
+                                };
+                                if data.len() + chunk.len() > max_bytes {
+                                    return serde_json::json!({"type": "error", "message": format!("File exceeds max_bytes ({max_bytes})")});
+                                }
+                                data.extend_from_slice(&chunk);
+                            }
+                            Some(file_response::Union::Done(d)) if d.id == job_id => {
+                                return serde_json::json!({
+                                    "type": "file_download",
+                                    "path": path,
+                                    "bytes": data.len(),
+                                    "data_base64": STANDARD.encode(&data),
+                                });
+                            }
+                            Some(file_response::Union::Error(e)) if e.id == job_id || e.id == 0 => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "error", "message": "Timed out downloading file"})
+        }
+        ws_bridge::FileOp::Upload { path, data_base64 } => {
+            let raw = match STANDARD.decode(&data_base64) {
+                Ok(b) => b,
+                Err(e) => return serde_json::json!({"type": "error", "message": format!("Invalid base64: {e}")}),
+            };
+            // RustDesk protocol: `FileAction::Receive` announces destination directory + FileEntry,
+            // followed by `FileResponse::Block` chunks and `FileResponse::Done`.
+            let (dest_dir, file_name) = match path.rsplit_once(['/', '\\']) {
+                Some((dir, name)) if !name.is_empty() => (dir.to_string(), name.to_string()),
+                _ => (String::new(), path.clone()),
+            };
+            let entry = FileEntry {
+                entry_type: FileType::File.into(),
+                name: file_name,
+                size: raw.len() as u64,
+                ..Default::default()
+            };
+            let msg = base::fs::new_receive(job_id, dest_dir, 0, vec![entry], raw.len() as u64);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("send failed: {e}")});
+            }
+            // Send data in 128 KiB blocks followed by Done.
+            for chunk in raw.chunks(128 * 1024) {
+                let block = FileTransferBlock {
+                    id: job_id,
+                    file_num: 0,
+                    data: chunk.to_vec().into(),
+                    compressed: false,
+                    ..Default::default()
+                };
+                if let Err(e) = stream.send(&base::fs::new_block(block)).await {
+                    return serde_json::json!({"type": "error", "message": format!("upload block failed: {e}")});
+                }
+            }
+            if let Err(e) = stream.send(&base::fs::new_done(job_id, 0)).await {
+                return serde_json::json!({"type": "error", "message": format!("upload finalize failed: {e}")});
+            }
+            serde_json::json!({"type": "ok", "path": path, "bytes": raw.len()})
+        }
+        ws_bridge::FileOp::Mkdir { path } => {
+            let mut fa = FileAction::new();
+            fa.set_create(FileDirCreate { id: job_id, path: path.clone(), ..Default::default() });
+            let mut msg = Message::new();
+            msg.set_file_action(fa);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("mkdir failed: {e}")});
+            }
+            while let Ok(Some(Ok(bytes))) = timeout(10_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Done(d)) if d.id == job_id => {
+                                return serde_json::json!({"type": "ok", "path": path});
+                            }
+                            Some(file_response::Union::Error(e)) => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "ok", "path": path})
+        }
+        ws_bridge::FileOp::Remove { path } => {
+            let mut fa = FileAction::new();
+            fa.set_remove_file(FileRemoveFile { id: job_id, path: path.clone(), file_num: 0, ..Default::default() });
+            let mut msg = Message::new();
+            msg.set_file_action(fa);
+            if let Err(e) = stream.send(&msg).await {
+                return serde_json::json!({"type": "error", "message": format!("remove failed: {e}")});
+            }
+            while let Ok(Some(Ok(bytes))) = timeout(10_000, stream.next()).await {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    if let Some(message::Union::FileResponse(fr)) = m.union {
+                        match fr.union {
+                            Some(file_response::Union::Done(d)) if d.id == job_id => {
+                                return serde_json::json!({"type": "ok", "path": path});
+                            }
+                            Some(file_response::Union::Error(e)) => {
+                                return serde_json::json!({"type": "error", "message": e.error});
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            serde_json::json!({"type": "ok", "path": path})
+        }
+    }
+}
+
 /// Upper bound for a password read from stdin, far above any real one.
 const MAX_STDIN_PASSWORD_LEN: usize = 4096;
 
@@ -410,28 +1060,45 @@ fn password_line_from(input: &mut impl std::io::Read, buf: &mut Vec<u8>) -> Stri
 const MAX_GOP_FRAMES: usize = 90;
 
 /// Decode the NEWEST frame of `frames` (a whole GOP, keyframe first) to PNG
-/// using ffmpeg. Returns true if a new image was written to `out_path`, false
-/// if there is nothing to decode.
-fn decode_latest_frame(frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str) -> ResultType<bool> {
+/// using ffmpeg. Supports VP9, VP8, AV1 (via IVF) and H.264 / H.265 (via Annex-B).
+fn decode_latest_frame(codec: VideoCodec, frames: &[(Vec<u8>, i64)], w: i32, h: i32, out_path: &str) -> ResultType<bool> {
     if frames.is_empty() || w == 0 || h == 0 {
         return Ok(false);
     }
-    let ivf_path = ws_bridge::frame_ivf_path();
-    write_ivf(&ivf_path, frames, w, h)?;
-    // Write to a temp file and rename, so a concurrent screenshot request
-    // never reads a half-written image. The temp name must keep an image
-    // extension: ffmpeg picks the output format from it, and a name ending in
-    // the pid ("...png.tmp.<pid>") fails with "Invalid argument".
-    // One name per call: two screenshots may decode at the same time.
+    let pid = std::process::id();
+    let in_path = match codec {
+        VideoCodec::Vp9 => {
+            let p = ws_bridge::frame_ivf_path();
+            write_ivf(&p, b"VP90", frames, w, h)?;
+            p
+        }
+        VideoCodec::Vp8 => {
+            let p = ws_bridge::frame_ivf_path();
+            write_ivf(&p, b"VP80", frames, w, h)?;
+            p
+        }
+        VideoCodec::Av1 => {
+            let p = ws_bridge::frame_ivf_path();
+            write_ivf(&p, b"AV01", frames, w, h)?;
+            p
+        }
+        VideoCodec::H264 => {
+            let p = format!("/tmp/headless-{pid}.h264");
+            write_annexb(&p, frames)?;
+            p
+        }
+        VideoCodec::H265 => {
+            let p = format!("/tmp/headless-{pid}.hevc");
+            write_annexb(&p, frames)?;
+            p
+        }
+    };
     static DECODE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let decode_id = DECODE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = format!("{}.tmp{}-{}.png", out_path, std::process::id(), decode_id);
-    // Not `-vframes 1`: that writes the FIRST frame of the file, i.e. the keyframe,
-    // so every screenshot showed the first image after connect. Select the last
-    // frame by index; `-vsync 0` stops ffmpeg from repeating it for later timestamps.
+    let tmp_path = format!("{}.tmp{}-{}.png", out_path, pid, decode_id);
     let select = format!("select=eq(n\\,{})", frames.len() - 1);
     let output = std::process::Command::new("ffmpeg")
-        .args(["-y", "-i", &ivf_path, "-vf", &select, "-vsync", "0", "-update", "1", &tmp_path])
+        .args(["-y", "-i", &in_path, "-vf", &select, "-vsync", "0", "-update", "1", &tmp_path])
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -908,7 +1575,79 @@ async fn handle_command(
                 }
             }
         }
-        // ScreenSize, PeerInfo, Status and Screenshot are handled by ws_bridge directly
+        ws_bridge::WsCommand::ClipboardSet { text, image_base64 } => {
+            use hbb_common::base64::{engine::general_purpose::STANDARD, Engine as _};
+            if let Some(t) = text {
+                bridge.set_clipboard_text(t.clone());
+                let mut msg = Message::new();
+                msg.set_clipboard(Clipboard {
+                    content: t.into_bytes().into(),
+                    format: ClipboardFormat::Text.into(),
+                    compress: false,
+                    ..Default::default()
+                });
+                handler.send(client::Data::Message(msg));
+            }
+            if let Some(b64) = image_base64 {
+                if let Ok(bytes) = STANDARD.decode(&b64) {
+                    bridge.set_clipboard_image_b64(Some(b64));
+                    let mut msg = Message::new();
+                    msg.set_clipboard(Clipboard {
+                        content: bytes.into(),
+                        format: ClipboardFormat::ImagePng.into(),
+                        compress: false,
+                        ..Default::default()
+                    });
+                    handler.send(client::Data::Message(msg));
+                }
+            }
+        }
+        ws_bridge::WsCommand::SwitchDisplay { display } => {
+            let (w, h) = bridge.get_screen_size(display.max(0) as usize).unwrap_or((0, 0));
+            bridge.set_active_display(display);
+            let mut misc = Misc::new();
+            misc.set_switch_display(SwitchDisplay {
+                display,
+                width: w,
+                height: h,
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            handler.send(client::Data::Message(msg));
+            // Also request fresh video for that display.
+            let mut r_misc = Misc::new();
+            r_misc.set_refresh_video_display(display);
+            let mut r_msg = Message::new();
+            r_msg.set_misc(r_misc);
+            handler.send(client::Data::Message(r_msg));
+        }
+        ws_bridge::WsCommand::SystemAction { action } => match action.as_str() {
+            "lock_screen" => {
+                let mut ke = KeyEvent::new();
+                ke.set_control_key(ControlKey::LockScreen);
+                ke.down = true;
+                send_key(ke);
+            }
+            "ctrl_alt_del" => {
+                if let Some(ke_down) = hotkey_event("delete", &["ctrl".into(), "alt".into()], true) {
+                    send_key(ke_down);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                }
+                if let Some(ke_up) = hotkey_event("delete", &["ctrl".into(), "alt".into()], false) {
+                    send_key(ke_up);
+                }
+            }
+            "restart" => {
+                let mut misc = Misc::new();
+                misc.set_restart_remote_device(true);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                handler.send(client::Data::Message(msg));
+            }
+            other => log::warn!("[headless] Unknown system_action: {other}"),
+        },
+        // ScreenSize, PeerInfo, Status, Screenshot, ClipboardGet, Terminal*, and File* are handled by ws_bridge
         _ => {}
     }
 }
@@ -955,7 +1694,7 @@ fn nav_recent(
 
 #[cfg(test)]
 mod frame_freshness_tests {
-    use super::{decode_latest_frame, write_ivf};
+    use super::{decode_latest_frame, write_ivf, VideoCodec};
 
     /// A fresh directory for one test (left in place: no temp-file dependency).
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
@@ -1025,11 +1764,11 @@ mod frame_freshness_tests {
         let png = png.to_str().unwrap();
 
         // Buffer holding all three frames, as the session loop does between two keyframes.
-        assert!(decode_latest_frame(&frames, 64, 64, png).unwrap());
+        assert!(decode_latest_frame(VideoCodec::Vp9, &frames, 64, 64, png).unwrap());
         assert!(near(first_pixel(std::path::Path::new(png)), [0, 0, 254]), "got the first frame, not the newest");
 
         // The same after the buffer was rewritten with a new batch.
-        assert!(decode_latest_frame(&frames[..2], 64, 64, png).unwrap());
+        assert!(decode_latest_frame(VideoCodec::Vp9, &frames[..2], 64, 64, png).unwrap());
         assert!(near(first_pixel(std::path::Path::new(png)), [0, 254, 0]), "got the first frame, not the newest");
     }
 
@@ -1037,7 +1776,7 @@ mod frame_freshness_tests {
     fn write_ivf_round_trips_frames() {
         let dir = scratch_dir("ivf");
         let ivf = dir.join("w.ivf");
-        write_ivf(ivf.to_str().unwrap(), &[(vec![1, 2, 3], 7), (vec![4], 9)], 8, 6).unwrap();
+        write_ivf(ivf.to_str().unwrap(), b"VP90", &[(vec![1, 2, 3], 7), (vec![4], 9)], 8, 6).unwrap();
         assert_eq!(read_ivf(ivf.to_str().unwrap()), vec![(vec![1, 2, 3], 7), (vec![4], 9)]);
     }
 }
